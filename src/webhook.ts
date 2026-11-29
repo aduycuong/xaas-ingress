@@ -45,7 +45,7 @@ export async function buildInput(mapping: Record<string, unknown> | null | undef
   for (const [name, value] of Object.entries(mapping)) {
     let resolved: unknown;
     try {
-      resolved = await resolveValue(value, scope, false);
+      resolved = await resolveValue(value, scope, "lenient");
     } catch (error) {
       if (!(error instanceof ExpressionError)) throw error;
     }
