@@ -93,7 +93,7 @@ function payloadJson(payload: CallParts): string {
  * did not start a run carried, so its owner can see why it was refused; `extra.problems` what did not fit the input schema.
  * Never throws: the record is not worth failing a call over.
  */
-export async function logTriggerEvent(sql: Sql, trigger: Pick<TriggerRow, "id" | "workspace_id">, outcome: "fired" | "rejected" | "skipped", reason: string | null, runId: string | null, extra: { payload?: CallParts; problems?: InputProblem[] } = {}) {
+export async function logTriggerEvent(sql: Sql, trigger: Pick<TriggerRow, "id" | "workspace_id">, outcome: "fired" | "rejected" | "skipped" | "scheduled", reason: string | null, runId: string | null, extra: { payload?: CallParts; problems?: InputProblem[] } = {}) {
   const payload = extra.payload ? payloadJson(extra.payload) : null;
   const problems = extra.problems?.length ? JSON.stringify(extra.problems) : null;
   try {
@@ -150,8 +150,11 @@ export type Call = {
   body: Record<string, unknown>;
   headers?: Headers;
   query?: Record<string, string>;
-  /** `api` is "Fire now" from the app: it skips the filter and the rate limit. */
-  source: "webhook" | "schedule" | "api" | "event";
+  /**
+   * `api` is "Fire now" from the app: it skips the filter and the rate limit. `scheduled` is an API call kept as a scheduled
+   * run, now at its time: it was authenticated and rate limited when called, and its `callbackUrl` was checked then.
+   */
+  source: "webhook" | "schedule" | "api" | "event" | "scheduled";
   triggeredBy?: string | null;
   causeRunId?: string | null;
   /** The workspace file that fired it (`file.*` trigger). */
@@ -162,13 +165,19 @@ export type Call = {
   callbackUrl?: string | null;
   /** The authentication the call came with (`authenticate`), kept on the run. */
   authenticationId?: string | null;
+  /** The scheduled run this call was kept as (`source: "scheduled"`), recorded on the run. */
+  scheduledRunId?: string | null;
 };
 
+/** What a call that passed every check makes: the run's input, environment, raw call and callback URL. */
+export type PreparedFire = { kind: "ready"; versionId: string; input: Record<string, unknown>; runEnv: string; triggerData: CallParts; callbackUrl: string | null };
+
 /**
- * Everything after authentication: enabled, workflow active, rate limit, filter, input
- * mapping, then the run under the concurrency policy. Every outcome is recorded.
+ * The checks of a call after authentication, without starting anything: enabled, workflow active, rate limit, environment,
+ * callback URL, filter, input mapping, input schema. A call that fails one is recorded and its outcome returned. Used by
+ * `fireTrigger`, and by an API call with `X-Xaas-Run-At` before it is kept as a scheduled run.
  */
-export async function fireTrigger(sql: Sql, env: Bindings, trigger: TriggerRow, call: Call): Promise<FireOutcome> {
+export async function prepareFire(sql: Sql, trigger: TriggerRow, call: Call): Promise<PreparedFire | FireOutcome> {
   // The raw call: what `{{ trigger… }}` reads in the filter, the mapping and (stored with the run) the workflow. A call that
   // starts no run keeps it on its trigger event instead, except a rate-limited one (a flood is not worth storing).
   const triggerData: CallParts = { body: call.body, headers: call.headers ? safeHeaders(call.headers) : {}, query: call.query ?? {}, ...(trigger.type === "cron" ? { scheduledAt: new Date().toISOString() } : {}) };
@@ -189,7 +198,7 @@ export async function fireTrigger(sql: Sql, env: Bindings, trigger: TriggerRow, 
   if (http && trigger.authentication_id && trigger.auth_rate_limit) {
     const [recent] = await sql`
       select count(*)::int as n from trigger_events e join triggers t on t.id = e.trigger_id
-      where t.authentication_id = ${trigger.authentication_id}::uuid and e.created_at > now() - interval '1 minute' and e.outcome in ('fired', 'skipped')`;
+      where t.authentication_id = ${trigger.authentication_id}::uuid and e.created_at > now() - interval '1 minute' and e.outcome in ('fired', 'skipped', 'scheduled')`;
     if (Number(recent?.n ?? 0) >= trigger.auth_rate_limit) return reject("rate_limited", 429);
   }
 
@@ -199,7 +208,8 @@ export async function fireTrigger(sql: Sql, env: Bindings, trigger: TriggerRow, 
 
   // The URL the call names for its run's events, decided now: a later change of the allowed origins does not move the
   // events of a run already accepted. Signed with the authentication the call came with, so it needs one with a secret.
-  let callbackUrl: string | null = null;
+  // A scheduled call had it decided when it was called.
+  let callbackUrl: string | null = call.source === "scheduled" ? (call.callbackUrl ?? null) : null;
   if (http) {
     const canSign = Boolean(call.authenticationId) && !(trigger.auth_methods ?? []).includes("none");
     const target = resolveCallbackTarget(trigger.callback_origins ?? [], call.callbackUrl, canSign);
@@ -219,10 +229,26 @@ export async function fireTrigger(sql: Sql, env: Bindings, trigger: TriggerRow, 
     await logTriggerEvent(sql, trigger, "rejected", "invalid_input", null, { payload: triggerData, problems });
     return { kind: "rejected", reason: "invalid_input", status: 422, problems };
   }
+  return { kind: "ready", versionId: trigger.current_version_id, input, runEnv, triggerData, callbackUrl };
+}
+
+/** Everything after authentication (`prepareFire`), then the run under the workflow's concurrency. Every outcome is recorded. */
+export async function fireTrigger(sql: Sql, env: Bindings, trigger: TriggerRow, call: Call): Promise<FireOutcome> {
+  const prepared = await prepareFire(sql, trigger, call);
+  if (prepared.kind !== "ready") return prepared;
+  const { versionId, input, runEnv, triggerData, callbackUrl } = prepared;
+  const skip = async (reason: Extract<FireOutcome, { kind: "skipped" }>["reason"]): Promise<FireOutcome> => {
+    await logTriggerEvent(sql, trigger, "skipped", reason, null, { payload: triggerData });
+    return { kind: "skipped", reason };
+  };
+  const reject = async (reason: "queue_full", status: 429): Promise<FireOutcome> => {
+    await logTriggerEvent(sql, trigger, "rejected", reason, null, { payload: triggerData });
+    return { kind: "rejected", reason, status };
+  };
   const inserted = await startRun(sql, env, {
     workspaceId: trigger.workspace_id,
     workflowId: trigger.workflow_id,
-    workflowVersionId: trigger.current_version_id,
+    workflowVersionId: versionId,
     triggerId: trigger.id,
     triggerType: isApiTrigger(trigger) ? "api" : trigger.type === "cron" ? "cron" : (trigger.type as "webhook" | "event"),
     input,
@@ -234,6 +260,7 @@ export async function fireTrigger(sql: Sql, env: Bindings, trigger: TriggerRow, 
     concurrency: { workflowId: trigger.workflow_id, whenFull: trigger.when_full, max: trigger.max_active_runs, queueCap: trigger.queue_cap },
     callbackUrl,
     authenticationId: call.authenticationId ?? null,
+    scheduledRunId: call.scheduledRunId ?? null,
   });
   // Not created: the workflow was full and the trigger skips, or its queue was full too.
   if (!inserted) return trigger.when_full === "skip" ? skip("already_running") : reject("queue_full", 429);

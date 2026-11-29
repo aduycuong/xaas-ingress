@@ -34,6 +34,8 @@ export type Bindings = {
   FACEBOOK_APP_SECRET?: string;
   /** What the Webhooks product of the Facebook app sends to verify `GET /hooks/facebook` (set the same text there). */
   FACEBOOK_WEBHOOK_VERIFY_TOKEN?: string;
+  /** Days ahead a scheduled run's QStash message may be published (the plan's longest delay; 7 when unset). Later ones wait for the app's sweep. */
+  QSTASH_MAX_DELAY_DAYS?: string;
 };
 
 /** Route of the runner. A runner change that reorders or renames steps comes with a new route. */
@@ -81,6 +83,8 @@ export type NewRun = {
   authenticationId?: string | null;
   /** The URL an API or webhook call named for its run's events (`X-Xaas-Callback-Url`): a waiting `run.started` delivery, made with the run. */
   callbackUrl?: string | null;
+  /** The scheduled run that starts it (`runs.scheduled_run_id`, unique: a scheduled run never makes two runs). */
+  scheduledRunId?: string | null;
 };
 
 export type InsertedRun = { runId: string; no: number; dispatched: boolean };
@@ -127,9 +131,9 @@ export async function insertRun(sql: Sql, run: NewRun): Promise<InsertedRun | nu
       ), counter as (
         update workspaces set run_counter = run_counter + 1 where id = ${run.workspaceId} and exists (select 1 from ok) returning run_counter
       )
-      insert into runs (id, no, workspace_id, workflow_id, workflow_version_id, trigger_id, trigger_type, authentication_id, input, trigger_data, triggered_by, retry_of, cause_run_id, cause_file_id, env, test, dispatched_at)
+      insert into runs (id, no, workspace_id, workflow_id, workflow_version_id, trigger_id, trigger_type, authentication_id, input, trigger_data, triggered_by, retry_of, cause_run_id, cause_file_id, scheduled_run_id, env, test, dispatched_at)
       select ${runId}, counter.run_counter, ${run.workspaceId}, ${run.workflowId}, ${run.workflowVersionId}, ${run.triggerId}::uuid,
-        ${run.triggerType}, ${run.authenticationId ?? null}::uuid, ${JSON.stringify(run.input)}::jsonb, ${run.triggerData ? JSON.stringify(run.triggerData) : null}::jsonb, ${run.triggeredBy ?? null}::uuid, ${run.retryOf ?? null}::uuid, ${run.causeRunId ?? null}::uuid, ${run.causeFileId ?? null}::uuid,
+        ${run.triggerType}, ${run.authenticationId ?? null}::uuid, ${JSON.stringify(run.input)}::jsonb, ${run.triggerData ? JSON.stringify(run.triggerData) : null}::jsonb, ${run.triggeredBy ?? null}::uuid, ${run.retryOf ?? null}::uuid, ${run.causeRunId ?? null}::uuid, ${run.causeFileId ?? null}::uuid, ${run.scheduledRunId ?? null}::uuid,
         ${run.env ?? "production"}, ${run.test ? JSON.stringify(run.test) : null}::jsonb, case when not (select f from full_) then now() end
       from counter
       returning id, no, dispatched_at`,

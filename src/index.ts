@@ -1,7 +1,10 @@
 // Ingress Worker: every way a run is started from outside goes through here.
 //   POST /wh/:token                          webhook or API trigger (token in the URL, plus its authentication)
 //   GET  /wh/:token/runs/:runId              state and result of a run of an API trigger (`?wait=`; same authentication)
+//   POST /wh/:token  + X-Xaas-Run-At         an API trigger's call kept as a scheduled run, started at that time (milestone 21)
+//   GET|DELETE /wh/:token/scheduled-runs/:id read or cancel such a scheduled run (same authentication)
 //   POST /internal/triggers/:id/fire         QStash schedule of a cron trigger (Upstash signature)
+//   POST /internal/scheduled-runs/:id/fire   QStash message of a scheduled run, at its time (Upstash signature)
 //   POST /internal/events/run-finished       QStash message from the runner (or the app) when a run ends (Upstash signature)
 //   POST /internal/events/run-node           QStash message from the runner: the run reached another node (at most every 5 s per run)
 //   POST /internal/events/emit               node `core.emit_event` of a run: start the `custom` triggers of the name (signed by the runner)
@@ -24,7 +27,8 @@ import { emitConnectionEvent, facebookEvents, facebookSignatureValid, learnTeleg
 import { emitSignatureValid, handleEmit } from "./emit";
 import { handleRunFinished } from "./events";
 import { fileEvents, fireWithFile, handleFileEvent, type FileEvent } from "./file-events";
-import { authenticate, fireTrigger, isApiTrigger, loadTriggerById, loadTriggerByToken, logTriggerEvent, type FireOutcome } from "./fire";
+import { authenticate, fireTrigger, isApiTrigger, loadTriggerById, loadTriggerByToken, logTriggerEvent, prepareFire, type Call, type FireOutcome } from "./fire";
+import { cancelScheduledRun, fireScheduledRun, parseRunAt, readScheduledRun, scheduleCall } from "./scheduled";
 import { deliverRunEvent, scheduleDeliveries } from "./deliveries";
 import { statusUrlOf, waitForRunResult } from "./results";
 import { dispatchQueued, environmentExists, startRun, type Bindings } from "./runs";
@@ -124,8 +128,9 @@ app.post("/wh/:token", async (c) => {
 
   const query = Object.fromEntries(url.searchParams);
   const api = isApiTrigger(trigger);
+  const token = c.req.param("token");
   // An API trigger may name its environment (`?env=staging`) and where its result goes (`X-Xaas-Callback-Url`).
-  const outcome = await fireTrigger(sql, c.env, trigger, {
+  const call: Call = {
     body: body.value,
     headers: c.req.raw.headers,
     query,
@@ -133,8 +138,26 @@ app.post("/wh/:token", async (c) => {
     env: api ? (query.env ?? null) : null,
     callbackUrl: c.req.header("x-xaas-callback-url") ?? null,
     authenticationId,
-  });
-  const { body: out, status } = answer(outcome, api ? (runId) => statusUrlOf(url.origin, c.req.param("token"), runId) : undefined);
+  };
+
+  // `X-Xaas-Run-At` (API triggers): the call is checked now, then kept and started once at that time.
+  const runAtHeader = c.req.header("x-xaas-run-at");
+  if (runAtHeader !== undefined) {
+    if (!api) return c.json({ error: "run_at_needs_an_api_trigger" }, 400);
+    const runAt = parseRunAt(runAtHeader);
+    if (!runAt.ok) return c.json({ status: "rejected", reason: runAt.error }, 422);
+    const prepared = await prepareFire(sql, trigger, call);
+    if (prepared.kind !== "ready") {
+      const { body: out, status } = answer(prepared);
+      return c.json(out, status);
+    }
+    const origin = c.env.PUBLIC_URL?.replace(/\/$/, "") || url.origin;
+    const scheduled = await scheduleCall(sql, c.env, trigger, { prepared, body: body.value, runAt: runAt.at, authenticationId, origin });
+    return c.json({ status: "scheduled", scheduledRunId: scheduled.id, runAt: scheduled.runAt.toISOString(), statusUrl: `${url.origin}/wh/${token}/scheduled-runs/${scheduled.id}` }, 202);
+  }
+
+  const outcome = await fireTrigger(sql, c.env, trigger, call);
+  const { body: out, status } = answer(outcome, api ? (runId) => statusUrlOf(url.origin, token, runId) : undefined);
   return c.json(out, status);
 });
 
@@ -156,6 +179,39 @@ app.get("/wh/:token/runs/:runId", async (c) => {
   const result = await waitForRunResult(sql, { triggerId: trigger.id, runId, statusUrl: statusUrlOf(url.origin, token, runId), seconds });
   if (!result) return c.json({ error: "not_found" }, 404);
   return c.json(result);
+});
+
+// A scheduled run of an API trigger, read or cancelled by its caller with the trigger's authentication (HMAC signs an empty body).
+app.on(["GET", "DELETE"], "/wh/:token/scheduled-runs/:id", async (c) => {
+  const sql = c.var.sql;
+  const token = c.req.param("token");
+  const id = c.req.param("id");
+  const trigger = await loadTriggerByToken(sql, token);
+  if (!trigger || !isApiTrigger(trigger) || !UUID.test(id)) return c.json({ error: "not_found" }, 404);
+  const url = new URL(c.req.url);
+  const { problem } = await authenticate(sql, c.env, trigger, { method: c.req.method, path: url.pathname, rawBody: "", headers: c.req.raw.headers });
+  if (problem) return c.json({ error: problem }, 401);
+
+  const withRun = <T extends { runId?: string }>(view: T) => (view.runId ? { ...view, runStatusUrl: statusUrlOf(url.origin, token, view.runId) } : view);
+  if (c.req.method === "DELETE") {
+    const result = await cancelScheduledRun(sql, c.env, trigger.id, id);
+    if (result.cancelled) return c.json({ status: "cancelled", scheduledRunId: id });
+    if (!result.view) return c.json({ error: "not_found" }, 404);
+    // Too late: it started, did not start, or was cancelled already.
+    return c.json({ error: "not_cancellable", ...withRun(result.view) }, 409);
+  }
+  const view = await readScheduledRun(sql, trigger.id, id);
+  if (!view) return c.json({ error: "not_found" }, 404);
+  return c.json(withRun(view));
+});
+
+app.post("/internal/scheduled-runs/:id/fire", async (c) => {
+  const checked = await verifiedQstashBody(c);
+  if ("error" in checked) return c.json({ error: checked.error }, checked.status);
+  const id = c.req.param("id");
+  // Gone or malformed: 200, a retry would not change it.
+  if (!UUID.test(id)) return c.json({ status: "ignored" });
+  return c.json(await fireScheduledRun(c.var.sql, c.env, id));
 });
 
 app.post("/internal/triggers/:id/fire", async (c) => {
