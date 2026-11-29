@@ -64,6 +64,7 @@ npx wrangler secret put INGRESS_API_TOKEN
 | `INGRESS_API_TOKEN` | Tự sinh một chuỗi ngẫu nhiên dài; đặt cùng giá trị vào `.env` của app |
 | `CALLBACK_SIGNING_KEY` | Cùng giá trị với runner: kiểm `callback_url` của node Async (`POST /callbacks/:nodeRunId/:attempt`) |
 | `QSTASH_URL` (tùy chọn) | Chỉ khi QStash của bạn không ở endpoint mặc định (theo vùng) |
+| `QSTASH_MAX_DELAY_DAYS` (tùy chọn, var) | Số ngày tối đa publish trước message của scheduled run (delay dài nhất của gói QStash: Free 7, Pay as you go 365); mặc định 7, xa hơn thì sweep của app publish sau. Cùng giá trị với app |
 
 4. Deploy:
 
@@ -161,7 +162,10 @@ Ingress nghe ở cổng 8788.
 | --- | --- | --- |
 | `POST /wh/:token` | Trigger `webhook` và `api` | Token trong URL, cộng cấu hình của trigger: `hmac` (header `X-Xaas-Signature: sha256=<hex>` của body thô, hoặc của `<timestamp>.<body thô>` khi có `X-Xaas-Timestamp`, lệch tối đa 5 phút) hoặc `bearer` |
 | `GET /wh/:token/runs/:runId` | Trạng thái và kết quả một run của trigger `api` (`?wait=0..30` giữ câu trả lời tới khi run xong) | Như trên; `hmac` ký `<timestamp>.GET.<path>`, `X-Xaas-Timestamp` bắt buộc |
+| `POST /wh/:token` + `X-Xaas-Run-At` | Trigger `api`: lời gọi được kiểm tra rồi giữ lại thành scheduled run, chạy một lần lúc đó (cột mốc 21 của app). `202 { status: "scheduled", scheduledRunId, runAt, statusUrl }` | Như `POST /wh/:token` |
+| `GET` / `DELETE /wh/:token/scheduled-runs/:id` | Đọc / huỷ scheduled run của trigger `api` đó | Như `GET /wh/:token/runs/:runId` (`hmac` ký `<timestamp>.<METHOD>.<path>.`) |
 | `POST /internal/triggers/:id/fire` | Schedule QStash của trigger `cron` | Chữ ký Upstash |
+| `POST /internal/scheduled-runs/:id/fire` | Message QStash của một scheduled run, tới giờ (app hoặc ingress publish với `notBefore`) | Chữ ký Upstash |
 | `POST /internal/events/run-finished` | Runner báo run kết thúc: gửi result callback, chạy run đang chờ slot và bắn trigger `event`. App gửi `{ runId, callbackOnly: true }` khi tự kết thúc run (hủy, sweep run treo) | Chữ ký Upstash |
 | `POST /internal/callbacks/deliver` | Một lần POST kết quả của run tới callback URL; trả 502 để QStash thử lại | Chữ ký Upstash |
 | `POST /triggers/:id/fire` | "Fire now" từ app | Bearer `INGRESS_API_TOKEN` |
