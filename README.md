@@ -174,6 +174,11 @@ Ingress nghe ở cổng 8788.
 | `POST /hooks/telegram/:botId` | Update của bot có connection bật sự kiện (app gọi `setWebhook`) | Header `X-Telegram-Bot-Api-Secret-Token`, so SHA-256 với `connection_subscriptions.secret_hash` |
 | `GET /hooks/facebook` | Facebook xác minh webhook của app | `hub.verify_token` = secret `FACEBOOK_WEBHOOK_VERIFY_TOKEN` |
 | `POST /hooks/facebook` | Webhook Page: comment, Messenger, Lead Ads | `X-Hub-Signature-256` (HMAC body bằng `FACEBOOK_APP_SECRET`) |
+| `GET /v1/folders[/<folder>]`, `GET` / `POST /v1/files/<path>`, `POST /v1/uploads/<id>/complete` | File API (cột mốc 24 của app): liệt kê, đọc (signed URL), upload file của workspace | Key của authentication: bearer hoặc `hmac` ký `<timestamp>.<METHOD>.<path>.<body>` (path, không gồm query) |
+
+### File API (`src/file-api.ts`)
+
+App bên ngoài dùng key của một authentication (không phải `none`) để tới file của workspace. Ingress tìm secret theo key id, kiểm như trigger, áp rate limit của authentication (đếm chung lời gọi trigger và lời gọi file, `callsLastMinute`), ghi `file_api_calls`, rồi POST lời gọi sang `<APP_URL>/api/internal/file-api` dưới dạng envelope `{ authenticationId, workspaceId, method, path, query, body }`, ký `X-Xaas-Signature: sha256=hex(hmac(INGRESS_API_TOKEN, "file-api.<ts>.<envelope>"))` cùng `X-Xaas-Timestamp` (có `INGRESS_API_TOKEN_NEXT` thì thêm chữ ký thứ hai, cách bằng dấu phẩy). App kiểm folder được cho phép (grant của authentication) và làm phần file; câu trả lời của app (JSON) trả nguyên cho caller, không gọi được app thì `502 app_unavailable`. Byte của file không qua đây: đọc bằng signed URL, upload bằng PUT lên URL presigned rồi `complete`. Cần var `APP_URL` (`wrangler.jsonc`) và migration của cột mốc 24 (bảng `file_api_calls`) trước khi deploy, vì rate limit của trigger cũng đọc bảng này.
 
 ### Sự kiện của connection (`src/connection-events.ts`)
 

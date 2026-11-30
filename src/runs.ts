@@ -27,6 +27,8 @@ export type Bindings = {
   INGRESS_API_TOKEN?: string;
   /** Optional second token, accepted next to the first while the token is rotated: set it, switch the app, then move it into INGRESS_API_TOKEN. */
   INGRESS_API_TOKEN_NEXT?: string;
+  /** URL of the xaas-workflows app, without a trailing slash: the file API passes its calls to `<APP_URL>/api/internal/file-api`, signed with the tokens above. */
+  APP_URL?: string;
   /** Key that decrypts the secrets of webhook triggers (same value as the app's TRIGGERS_ENCRYPTION_KEY). */
   TRIGGERS_ENCRYPTION_KEY?: string;
   /** Facebook app of the xaas-workflows app (same values): checks `X-Hub-Signature-256` of Page webhooks, tells XAAS's own Messenger echoes. */

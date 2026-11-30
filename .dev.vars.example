@@ -8,7 +8,9 @@ QSTASH_NEXT_SIGNING_KEY=
 # QSTASH_URL=
 # Where Upstash reaches the runner Worker, without a trailing slash.
 RUNNER_URL=
-# Shared with the xaas-workflows app for POST /runs.
+# Shared with the xaas-workflows app for POST /runs; also signs the file API calls passed to the app.
 INGRESS_API_TOKEN=
+# The xaas-workflows app (file API: /v1/... goes to <APP_URL>/api/internal/file-api). Locally: http://localhost:3000
+# APP_URL=
 # Checks the callback URLs of async nodes (same value as the runner).
 CALLBACK_SIGNING_KEY=
