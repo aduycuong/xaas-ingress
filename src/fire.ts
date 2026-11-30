@@ -3,7 +3,8 @@
 import { decryptSecret } from "./crypto";
 import { resolveCallbackTarget } from "./callback-target";
 import { validateInput, type InputProblem } from "./input-schema";
-import { type Bindings, type Sql, environmentExists, startRun, uuidv7 } from "./runs";
+import { variableNames } from "./graph";
+import { type Bindings, type Sql, environmentExists, readVariables, startRun, uuidv7 } from "./runs";
 import { buildInput, callScope, checkKeyAuth, passesFilter, safeHeaders, type AuthProblem, type CallParts, type Filter, type KeyMethod } from "./webhook";
 
 export type TriggerRow = {
@@ -228,7 +229,7 @@ export async function prepareFire(sql: Sql, trigger: TriggerRow, call: Call): Pr
     callbackUrl = target.url;
   }
 
-  const scope = callScope(triggerData);
+  const scope = callScope(triggerData, await readVariables(sql, trigger.workspace_id, runEnv, variableNames([trigger.filter, trigger.input_mapping])));
   if (call.source !== "api" && call.source !== "schedule" && !(await passesFilter(trigger.filter, scope))) return reject("filter_not_matched", 422);
 
   // The mapping makes the input for every kind of call; a schedule has no body, so only its fixed values and `scheduledAt` count.
