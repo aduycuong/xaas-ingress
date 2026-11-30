@@ -137,8 +137,22 @@ async function authenticationSecret(sql: Sql, env: Bindings, authenticationId: s
   }
 }
 
+/**
+ * Calls an authentication took in the last minute, for its rate limit: trigger calls (fired, skipped, scheduled) and
+ * file API calls served (milestone 24 of the app), counted together.
+ */
+export async function callsLastMinute(sql: Sql, authenticationId: string): Promise<number> {
+  const [row] = await sql`
+    select
+      (select count(*) from trigger_events e join triggers t on t.id = e.trigger_id
+        where t.authentication_id = ${authenticationId}::uuid and e.created_at > now() - interval '1 minute' and e.outcome in ('fired', 'skipped', 'scheduled'))
+      + (select count(*) from file_api_calls f
+        where f.authentication_id = ${authenticationId}::uuid and f.created_at > now() - interval '1 minute' and f.outcome = 'served') as n`;
+  return Number(row?.n ?? 0);
+}
+
 /** "Last used" of a secret, at most once a minute (a busy key does not write on every call). Never throws. */
-async function touchSecret(sql: Sql, keyId: string): Promise<void> {
+export async function touchSecret(sql: Sql, keyId: string): Promise<void> {
   try {
     await sql`update authentication_secrets set last_used_at = now() where key_id = ${keyId} and (last_used_at is null or last_used_at < now() - interval '1 minute')`;
   } catch (error) {
@@ -194,12 +208,9 @@ export async function prepareFire(sql: Sql, trigger: TriggerRow, call: Call): Pr
   if (trigger.workflow_status !== "active" || !trigger.current_version_id) return skip("workflow_not_active");
 
   const http = call.source === "webhook";
-  // The rate limit of the authentication counts the calls of every trigger that uses it.
+  // The rate limit of the authentication counts the calls of every trigger that uses it, and its file API calls.
   if (http && trigger.authentication_id && trigger.auth_rate_limit) {
-    const [recent] = await sql`
-      select count(*)::int as n from trigger_events e join triggers t on t.id = e.trigger_id
-      where t.authentication_id = ${trigger.authentication_id}::uuid and e.created_at > now() - interval '1 minute' and e.outcome in ('fired', 'skipped', 'scheduled')`;
-    if (Number(recent?.n ?? 0) >= trigger.auth_rate_limit) return reject("rate_limited", 429);
+    if ((await callsLastMinute(sql, trigger.authentication_id)) >= trigger.auth_rate_limit) return reject("rate_limited", 429);
   }
 
   // An API trigger runs where the caller asks (production by default); the others where they are set.

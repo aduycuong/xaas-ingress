@@ -16,6 +16,7 @@
 //   POST /hooks/telegram/:botId              updates of a bot whose connection emits events (secret_token of setWebhook)
 //   GET  /hooks/facebook                     verification of the Facebook app's Page webhook (verify token)
 //   POST /hooks/facebook                     Page webhook deliveries: comments, Messenger, leads (X-Hub-Signature-256)
+//   GET|POST /v1/folders|files|uploads/...   file API: workspace files with the key of an authentication, passed to the app (file-api.ts)
 // Database access is plain SQL: the tables are owned and migrated by the xaas-workflows app.
 
 import { Receiver } from "@upstash/qstash";
@@ -26,6 +27,7 @@ import { handleCallback } from "./callbacks";
 import { emitConnectionEvent, facebookEvents, facebookSignatureValid, learnTelegramChat, sha256Hex, telegramChatOf, telegramEvent, touchSubscription } from "./connection-events";
 import { emitSignatureValid, handleEmit } from "./emit";
 import { handleRunFinished } from "./events";
+import { handleFileApi } from "./file-api";
 import { fileEvents, fireWithFile, handleFileEvent, type FileEvent } from "./file-events";
 import { authenticate, fireTrigger, isApiTrigger, loadTriggerById, loadTriggerByToken, logTriggerEvent, prepareFire, type Call, type FireOutcome } from "./fire";
 import { cancelScheduledRun, fireScheduledRun, parseRunAt, readScheduledRun, scheduleCall } from "./scheduled";
@@ -108,6 +110,9 @@ app.onError((error, c) => {
   // 500 makes QStash retry a delivery.
   return c.json({ error: "could_not_start_run" }, 500);
 });
+
+// The file API (milestone 24 of the app): the key of an authentication, its rate limit, then the app does the work.
+app.on(["GET", "POST"], "/v1/*", (c) => handleFileApi(c.var.sql, c.env, c.req.raw));
 
 app.post("/wh/:token", async (c) => {
   const sql = c.var.sql;

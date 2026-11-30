@@ -15,6 +15,8 @@
   "vars": {
     "RUNNER_URL": "https://runner.xaas.im",
     "PUBLIC_URL": "https://ingress.xaas.im",
+    // The xaas-workflows app: the file API (/v1/...) passes its calls to <APP_URL>/api/internal/file-api.
+    "APP_URL": "https://xaas.im",
     "QSTASH_URL": "https://qstash-eu-central-1.upstash.io"
     // Optional: "QSTASH_MAX_DELAY_DAYS": days ahead a scheduled run's message is published (the QStash plan's longest delay; 7 by default).
   }
