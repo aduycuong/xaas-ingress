@@ -8,10 +8,12 @@ export const ENDED_STATUSES = ["succeeded", "failed", "cancelled"] as const;
 /**
  * One node the run reached. `id` is the node's id in the graph of the run's version (`definition.nodes[].id`, as the
  * integration guide of that version lists it), `label` its name there. Nodes the run has not reached (or never will, on a
- * branch not taken) are not listed. No output: only the run's own `output` leaves XAAS.
+ * branch not taken) are not listed. No output: only the run's own `output` leaves XAAS. A node inside a For each loop is
+ * listed once per item, with `iteration` (the item's index, from 0).
  */
 export type RunNode = {
   id: string;
+  iteration?: number;
   label: string | null;
   type: string;
   status: "running" | "succeeded" | "warning" | "failed" | "skipped" | "cancelled";
@@ -50,17 +52,17 @@ export type RunResult = {
 
 type StoredError = { code?: string; message?: string } | null;
 export type RunRow = { id: string; no: number; version: number; status: RunResult["status"]; env: string; created_at: Date | string; started_at: Date | string | null; finished_at: Date | string | null; output: unknown; error: StoredError };
-type NodeRow = { node_id: string; label: string | null; node_type: string; status: RunNode["status"]; started_at: Date | string; finished_at: Date | string | null; error: StoredError };
+type NodeRow = { node_id: string; iteration?: number | null; label: string | null; node_type: string; status: RunNode["status"]; started_at: Date | string; finished_at: Date | string | null; error: StoredError };
 
 const publicError = (error: StoredError) => (error ? { code: error.code ?? "ERROR", message: error.message ?? "" } : null);
 
 export function toRunNode(row: NodeRow): RunNode {
-  return { id: row.node_id, label: row.label, type: row.node_type, status: row.status, startedAt: iso(row.started_at) as string, finishedAt: iso(row.finished_at), error: publicError(row.error) };
+  return { id: row.node_id, ...(row.iteration != null ? { iteration: row.iteration } : {}), label: row.label, type: row.node_type, status: row.status, startedAt: iso(row.started_at) as string, finishedAt: iso(row.finished_at), error: publicError(row.error) };
 }
 
 /** The nodes a run has reached, in the order they started. */
 export async function loadRunNodes(sql: Sql, runId: string): Promise<RunNode[]> {
-  const rows = await sql`select node_id, label, node_type, status, started_at, finished_at, error from node_runs where run_id = ${runId}::uuid order by started_at, node_id`;
+  const rows = await sql`select node_id, iteration, label, node_type, status, started_at, finished_at, error from node_runs where run_id = ${runId}::uuid order by started_at, node_id, iteration`;
   return (rows as NodeRow[]).map(toRunNode);
 }
 
