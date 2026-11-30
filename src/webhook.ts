@@ -20,9 +20,13 @@ async function sameSignature(given: string, secret: string, signed: string): Pro
 
 export type CallParts = { body: unknown; headers: Record<string, string>; query: Record<string, string>; scheduledAt?: string };
 
-/** What filters and mappings read: `{{ trigger.body… }}`, `{{ trigger.headers… }}`, `{{ trigger.query… }}`, `{{ trigger.scheduledAt }}`. Header names are lower case. There is no `input` yet: the mapping makes it. */
-export function callScope(parts: CallParts): Scope {
-  return { input: undefined, trigger: parts, run: { id: "", no: null, env: "production" }, nodes: {} };
+/**
+ * What filters and mappings read: `{{ trigger.body… }}`, `{{ trigger.headers… }}`, `{{ trigger.query… }}`, `{{ trigger.scheduledAt }}`,
+ * and `{{ vars.NAME }}` (the workspace variables they name, in the run's environment). Header names are lower case. There is
+ * no `input` yet: the mapping makes it.
+ */
+export function callScope(parts: CallParts, vars: Record<string, unknown> = {}): Scope {
+  return { input: undefined, trigger: parts, run: { id: "", no: null, env: "production" }, nodes: {}, vars };
 }
 
 export type Filter = { join: "and" | "or"; conditions: { left: unknown; op: IfNode["data"]["conditions"][number]["op"]; right?: unknown }[] };

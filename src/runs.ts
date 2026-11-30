@@ -5,6 +5,7 @@
 import { announceRunStarted } from "./deliveries";
 import { Client } from "@upstash/workflow";
 import type { Sql } from "./db";
+import { variableValue } from "./graph";
 
 export type { Sql };
 
@@ -101,6 +102,28 @@ export async function environmentExists(sql: Sql, workspaceId: string, name: str
   if (!ENVIRONMENT_NAME.test(name)) return false;
   const [row] = await sql`select 1 as ok from environments where workspace_id = ${workspaceId}::uuid and name = ${name}`;
   return Boolean(row);
+}
+
+/**
+ * The values of the named workspace variables in `env` (else their default), read as their types, for the filter and
+ * mapping of a trigger (`{{ vars.NAME }}`). Secrets are never read here; a variable without a readable value is left out.
+ * The runner reads them the same way (`readVariables` of runner/src/engine.ts).
+ */
+export async function readVariables(sql: Sql, workspaceId: string, env: string, names: string[]): Promise<Record<string, unknown>> {
+  if (names.length === 0) return {};
+  const rows = await sql`
+    select v.name, v.type, coalesce(own.value, def.value) as value
+    from variables v
+      left join variable_values own on own.variable_id = v.id and own.environment = ${env}
+      left join variable_values def on def.variable_id = v.id and def.environment = '*'
+    where v.workspace_id = ${workspaceId}::uuid and v.kind = 'variable' and v.name = any(${names}::text[])`;
+  const out: Record<string, unknown> = {};
+  for (const row of rows) {
+    if (typeof row.value !== "string") continue;
+    const value = variableValue(row.type, row.value);
+    if (value !== undefined) out[row.name] = value;
+  }
+  return out;
 }
 
 /**
