@@ -18,6 +18,8 @@ const MAX_BODY_BYTES = 256 * 1024;
 /** What the ingress signs before the timestamp and the envelope, as the app checks it (`lib/file-api/constants.ts`). */
 const PURPOSE = "file-api";
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /** The key id a call names: the part before the dot of a bearer token, or `X-Xaas-Key-Id` of an HMAC call. */
 export function keyIdOf(headers: Headers): string | null {
   const authorization = headers.get("authorization");
@@ -40,11 +42,11 @@ type KeyRow = { key_id: string; secret: string; authentication_id: string; works
 const json = (body: Record<string, unknown>, status: number) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
 /** Records a call that passed authentication: served ones count against the rate limit and show in Calls · 24h. Never throws. */
-async function recordCall(sql: Sql, key: KeyRow, method: string, path: string, outcome: "served" | "rate_limited", status: number): Promise<void> {
+async function recordCall(sql: Sql, key: KeyRow, method: string, path: string, outcome: "served" | "rate_limited", status: number, fileAccessId: string | null = null): Promise<void> {
   try {
     await sql`
-      insert into file_api_calls (workspace_id, authentication_id, key_id, method, path, outcome, status_code)
-      values (${key.workspace_id}::uuid, ${key.authentication_id}::uuid, ${key.key_id}, ${method}, ${path.slice(0, 500)}, ${outcome}, ${status})`;
+      insert into file_api_calls (workspace_id, authentication_id, key_id, method, path, outcome, status_code, file_access_id)
+      values (${key.workspace_id}::uuid, ${key.authentication_id}::uuid, ${key.key_id}, ${method}, ${path.slice(0, 500)}, ${outcome}, ${status}, ${fileAccessId}::uuid)`;
   } catch (error) {
     console.warn("[ingress] could not record a file API call", error);
   }
@@ -103,6 +105,7 @@ export async function handleFileApi(sql: Sql, env: Bindings, request: Request): 
   const timestamp = String(Math.floor(Date.now() / 1000));
 
   let status = 502;
+  let fileAccessId: string | null = null;
   let answer = JSON.stringify({ error: "app_unavailable", message: "Files could not be reached. Try again." });
   try {
     const response = await fetch(`${appUrl}/api/internal/file-api`, {
@@ -115,12 +118,15 @@ export async function handleFileApi(sql: Sql, env: Bindings, request: Request): 
     if ((response.headers.get("content-type") ?? "").includes("application/json")) {
       status = response.status;
       answer = text;
+      // The file access that allowed the call, for its Calls · 24h (the app names it).
+      const allowedBy = response.headers.get("x-xaas-file-access-id") ?? "";
+      fileAccessId = UUID.test(allowedBy) ? allowedBy : null;
     } else {
       console.warn(`[ingress] file API: the app answered ${response.status} without JSON`);
     }
   } catch (error) {
     console.warn("[ingress] file API: the app could not be reached", error);
   }
-  await recordCall(sql, key, method, url.pathname, "served", status);
+  await recordCall(sql, key, method, url.pathname, "served", status, fileAccessId);
   return new Response(answer, { status, headers: { "content-type": "application/json" } });
 }
