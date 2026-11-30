@@ -60,3 +60,9 @@ test("where a run is: the nodes running now, and what it waits for (an async nod
   assert.equal(running.current.length, 2);
   assert.deepEqual(running.waiting, { kind: "human", node: "approve" });
 });
+
+test("a node inside a For each loop is listed per item, with its iteration", () => {
+  const node = toRunNode({ node_id: "fetch", iteration: 2, label: "Fetch", node_type: "action", status: "succeeded", started_at: "2026-11-26T08:00:02Z", finished_at: null, error: null });
+  assert.equal(node.iteration, 2);
+  assert.equal("iteration" in toRunNode({ node_id: "a", iteration: null, label: null, node_type: "action", status: "running", started_at: "2026-11-26T08:00:02Z", finished_at: null, error: null }), false);
+});
