@@ -121,11 +121,12 @@ export async function deliverRunEvent(sql: Sql, env: Bindings, params: { deliver
   if (!row || row.delivery_status !== "sending") return { status: 200, body: { skipped: row ? row.delivery_status : "not_found" } };
 
   const finalAttempt = params.retried >= DELIVERY_RETRIES;
-  const record = async (outcome: { ok: boolean; statusCode: number | null; error: string | null }) => {
+  // `payload` keeps the body of this attempt, as signed and sent, for the callback drawer of the app.
+  const record = async (outcome: { ok: boolean; statusCode: number | null; error: string | null }, payload: string) => {
     const status = outcome.ok ? "delivered" : finalAttempt ? "failed" : "sending";
     await sql`
       update run_deliveries set attempts = attempts + 1, status = ${status}, last_status_code = ${outcome.statusCode}, last_error = ${outcome.error},
-        delivered_at = case when ${outcome.ok} then now() else delivered_at end
+        payload = ${payload}, delivered_at = case when ${outcome.ok} then now() else delivered_at end
       where id = ${params.deliveryId}::uuid`;
     return status;
   };
@@ -168,7 +169,7 @@ export async function deliverRunEvent(sql: Sql, env: Bindings, params: { deliver
   } catch (error) {
     outcome = { ok: false, statusCode: null, error: error instanceof Error ? error.message.slice(0, 300) : "The URL could not be reached." };
   }
-  const status = await record(outcome);
+  const status = await record(outcome, body);
   return status === "sending" ? { status: 502, body: { status, error: outcome.error } } : { status: 200, body: { status } };
 }
 
