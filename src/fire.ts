@@ -4,7 +4,7 @@ import { decryptSecret } from "./crypto";
 import { resolveCallbackTarget } from "./callback-target";
 import { validateInput, type InputProblem } from "./input-schema";
 import { variableNames } from "./graph";
-import { type Bindings, type Sql, environmentExists, readVariables, startRun, uuidv7 } from "./runs";
+import { type Bindings, type Sql, environmentExists, insertRun, readVariables, startRun, uuidv7 } from "./runs";
 import { buildInput, callScope, checkKeyAuth, passesFilter, safeHeaders, type AuthProblem, type CallParts, type Filter, type KeyMethod } from "./webhook";
 
 export type TriggerRow = {
@@ -37,16 +37,18 @@ export type TriggerRow = {
   queue_cap: number;
   /** API triggers: the last segment of their URL. */
   webhook_token?: string | null;
+  /** API triggers: `POST /api/:token/call` is on (milestone 29). */
+  call_enabled?: boolean;
   /** The workflow's origins a call may name in `X-Xaas-Callback-Url` (`callback-target.ts`). */
   callback_origins?: string[] | null;
 };
 
 export type FireOutcome =
   | { kind: "started"; runId: string; no: number; queued: boolean }
-  | { kind: "rejected"; reason: "invalid_signature" | "missing_auth" | "stale_signature" | "filter_not_matched" | "rate_limited" | "queue_full" | "unknown_environment" | "callback_url_not_allowed" | "callback_needs_secret"; status: 401 | 422 | 429 }
+  | { kind: "rejected"; reason: "invalid_signature" | "missing_auth" | "stale_signature" | "filter_not_matched" | "rate_limited" | "queue_full" | "workflow_full" | "unknown_environment" | "callback_url_not_allowed" | "callback_needs_secret"; status: 401 | 422 | 429 }
   /** The input (after the mapping) does not fit the input schema of the published version. */
   | { kind: "rejected"; reason: "invalid_input"; status: 422; problems: InputProblem[] }
-  | { kind: "skipped"; reason: "trigger_disabled" | "workflow_not_active" | "already_running" | "loop_detected" };
+  | { kind: "skipped"; reason: "call_not_enabled" | "workflow_not_callable" | "trigger_disabled" | "workflow_not_active" | "already_running" | "loop_detected" };
 
 export async function loadTriggerById(sql: Sql, id: string): Promise<TriggerRow | null> {
   const [row] = await sql`
@@ -61,7 +63,7 @@ export async function loadTriggerById(sql: Sql, id: string): Promise<TriggerRow 
 export async function loadTriggerByToken(sql: Sql, token: string): Promise<TriggerRow | null> {
   const [row] = await sql`
     select t.id, t.type, t.enabled, t.workspace_id, t.workflow_id, t.filter, t.input_mapping,
-      t.env, t.webhook_token,
+      t.env, t.webhook_token, t.call_enabled,
       w.callback_allowed_origins as callback_origins, w.status as workflow_status, w.current_version_id,
       t.authentication_id, a.methods as auth_methods, a.rate_limit_per_minute as auth_rate_limit, t.when_full, w.max_active_runs, w.queue_cap
     from triggers t join workflows w on w.id = t.workflow_id left join authentications a on a.id = t.authentication_id
@@ -184,6 +186,9 @@ export type Call = {
   scheduledRunId?: string | null;
 };
 
+/** Triggers of one kind only, by the route they are called on: `/wh` is for webhooks, `/api` for API triggers. */
+export const calledOn = (trigger: TriggerRow | null, route: "wh" | "api") => (trigger && isApiTrigger(trigger) === (route === "api") ? trigger : null);
+
 /** What a call that passed every check makes: the run's input, environment, raw call and callback URL. */
 export type PreparedFire = { kind: "ready"; versionId: string; input: Record<string, unknown>; runEnv: string; triggerData: CallParts; callbackUrl: string | null };
 
@@ -242,6 +247,37 @@ export async function prepareFire(sql: Sql, trigger: TriggerRow, call: Call): Pr
     return { kind: "rejected", reason: "invalid_input", status: 422, problems };
   }
   return { kind: "ready", versionId: trigger.current_version_id, input, runEnv, triggerData, callbackUrl };
+}
+
+/**
+ * The run of `POST /api/:token/call`, after `prepareFire`: it takes a slot now or is refused (a caller who waits for the
+ * result is not queued). Throws the unique violation of a key another call took meanwhile (`isKeyTaken`).
+ */
+export async function insertCallRun(sql: Sql, trigger: TriggerRow, prepared: PreparedFire, call: { authenticationId: string | null; idempotencyKey: string | null }): Promise<{ kind: "created"; runId: string; no: number } | FireOutcome> {
+  const inserted = await insertRun(sql, {
+    workspaceId: trigger.workspace_id,
+    workflowId: trigger.workflow_id,
+    workflowVersionId: prepared.versionId,
+    triggerId: trigger.id,
+    triggerType: "api",
+    input: prepared.input,
+    triggerData: prepared.triggerData as unknown as Record<string, unknown>,
+    env: prepared.runEnv,
+    concurrency: { workflowId: trigger.workflow_id, whenFull: "skip", max: trigger.max_active_runs, queueCap: trigger.queue_cap },
+    callbackUrl: prepared.callbackUrl,
+    authenticationId: call.authenticationId,
+    mode: "call",
+    idempotencyKey: call.idempotencyKey,
+  });
+  if (!inserted) return refuse(sql, trigger, prepared, { kind: "rejected", reason: "workflow_full", status: 429 });
+  await logTriggerEvent(sql, trigger, "fired", null, inserted.runId);
+  return { kind: "created", runId: inserted.runId, no: inserted.no };
+}
+
+/** Records a call that passed `prepareFire` and still starts nothing. */
+export async function refuse<T extends Extract<FireOutcome, { kind: "rejected" | "skipped" }>>(sql: Sql, trigger: TriggerRow, prepared: PreparedFire, outcome: T): Promise<T> {
+  await logTriggerEvent(sql, trigger, outcome.kind, outcome.reason, null, { payload: prepared.triggerData });
+  return outcome;
 }
 
 /** Everything after authentication (`prepareFire`), then the run under the workflow's concurrency. Every outcome is recorded. */

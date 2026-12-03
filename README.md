@@ -160,10 +160,12 @@ Ingress nghe ở cổng 8788.
 
 | Ruta | Dùng cho | Xác thực |
 | --- | --- | --- |
-| `POST /wh/:token` | Trigger `webhook` và `api` | Token trong URL, cộng cấu hình của trigger: `hmac` (header `X-Xaas-Signature: sha256=<hex>` của body thô, hoặc của `<timestamp>.<body thô>` khi có `X-Xaas-Timestamp`, lệch tối đa 5 phút) hoặc `bearer` |
-| `GET /wh/:token/runs/:runId` | Trạng thái và kết quả một run của trigger `api` (`?wait=0..30` giữ câu trả lời tới khi run xong) | Như trên; `hmac` ký `<timestamp>.GET.<path>`, `X-Xaas-Timestamp` bắt buộc |
-| `POST /wh/:token` + `X-Xaas-Run-At` | Trigger `api`: lời gọi được kiểm tra rồi giữ lại thành scheduled run, chạy một lần lúc đó (cột mốc 21 của app). `202 { status: "scheduled", scheduledRunId, runAt, statusUrl }` | Như `POST /wh/:token` |
-| `GET` / `DELETE /wh/:token/scheduled-runs/:id` | Đọc / huỷ scheduled run của trigger `api` đó | Như `GET /wh/:token/runs/:runId` (`hmac` ký `<timestamp>.<METHOD>.<path>.`) |
+| `POST /wh/:token` | Chỉ trigger `webhook`; chạy nền | Token trong URL, cộng cấu hình của trigger: `hmac` (header `X-Xaas-Signature: sha256=<hex>` của body thô, hoặc của `<timestamp>.<body thô>` khi có `X-Xaas-Timestamp`, lệch tối đa 5 phút) hoặc `bearer` |
+| `POST /api/:token/start` | Trigger `api`: chạy nền, trả `runId` và `statusUrl` | Như `POST /wh/:token` |
+| `POST /api/:token/call` | Trigger `api` có `call_enabled`: chạy ngay trong request, trả kết quả, tối đa 25 giây (`src/call.ts`, cột mốc 29). Cần service binding `RUNNER` và secret `CALLBACK_SIGNING_KEY`; nhận `Idempotency-Key` | Như `POST /wh/:token` |
+| `GET /api/:token/runs/:runId` | Trạng thái và kết quả một run của trigger `api` (`?wait=0..30` giữ câu trả lời tới khi run xong) | Như trên; `hmac` ký `<timestamp>.GET.<path>`, `X-Xaas-Timestamp` bắt buộc |
+| `POST /api/:token/start` + `X-Xaas-Run-At` | Trigger `api`: lời gọi được kiểm tra rồi giữ lại thành scheduled run, chạy một lần lúc đó (cột mốc 21 của app). `202 { status: "scheduled", scheduledRunId, runAt, statusUrl }` | Như `POST /wh/:token` |
+| `GET` / `DELETE /api/:token/scheduled-runs/:id` | Đọc / huỷ scheduled run của trigger `api` đó | Như `GET /api/:token/runs/:runId` (`hmac` ký `<timestamp>.<METHOD>.<path>.`) |
 | `POST /internal/triggers/:id/fire` | Schedule QStash của trigger `cron` | Chữ ký Upstash |
 | `POST /internal/scheduled-runs/:id/fire` | Message QStash của một scheduled run, tới giờ (app hoặc ingress publish với `notBefore`) | Chữ ký Upstash |
 | `POST /internal/events/run-finished` | Runner báo run kết thúc: gửi result callback, chạy run đang chờ slot và bắn trigger `event`. App gửi `{ runId, callbackOnly: true }` khi tự kết thúc run (hủy, sweep run treo) | Chữ ký Upstash |
@@ -200,7 +202,7 @@ Sau khi deploy, trỏ webhook Page của app Facebook về đây một lần, t�
 
 ### Kết quả của trigger `api` (`src/results.ts`, `src/callback-target.ts`)
 
-- Câu trả lời 202 có `statusUrl` (`/wh/:token/runs/:runId`). `GET` trả `{ runId, no, version, status, env, createdAt, startedAt, finishedAt, output, error, nodes, statusUrl }`; `nodes[]` là các node run đã tới (`{ id, label, type, status, startedAt, finishedAt, error }`, `id` là id của node trong graph của `version`), không có output của node; chỉ run thật của chính trigger đó (run test, run của trigger khác: 404).
+- Câu trả lời 202 có `statusUrl` (`/api/:token/runs/:runId`). `GET` trả `{ runId, no, version, status, env, createdAt, startedAt, finishedAt, output, error, nodes, statusUrl }`; `nodes[]` là các node run đã tới (`{ id, label, type, status, startedAt, finishedAt, error }`, `id` là id của node trong graph của `version`), không có output của node; chỉ run thật của chính trigger đó (run test, run của trigger khác: 404).
 - **Result callback** (`triggers.callback_*`): URL mặc định, hoặc header `X-Xaas-Callback-Url` khi origin nằm trong `callback_allowed_origins` (`https://*.host` khớp subdomain). Callback tắt mà gọi có header: `422 callbacks_off`; origin không được phép: `422 callback_url_not_allowed`. URL được chốt lúc nhận lời gọi: dòng `run_callbacks` tạo cùng transaction với run.
 - Khi run kết thúc, `run-finished` chuyển `run_callbacks` từ `waiting` sang `sending` (một lần) và publish QStash tới `/internal/callbacks/deliver`, 3 lần thử lại. Mỗi lần thử ký lại: `X-Xaas-Timestamp` + `X-Xaas-Signature: sha256=<hex HMAC(secret của trigger, "<timestamp>.<body>")>`, cùng `X-Xaas-Event`, `X-Xaas-Delivery-Id`, `X-Xaas-Run-Id`; không theo redirect, timeout 15 s. Output trên 64 KB bị bỏ (`outputOmitted: true`).
 

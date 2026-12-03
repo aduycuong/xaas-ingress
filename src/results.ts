@@ -1,4 +1,4 @@
-// The result of a run as its caller sees it: the answer of `GET /wh/:token/runs/:runId`, and the `run` of the events
+// The result of a run as its caller sees it: the answer of `GET /api/:token/runs/:runId`, and the `run` of the events
 // status callbacks receive (`deliveries.ts`).
 
 import type { Sql } from "./runs";
@@ -46,7 +46,7 @@ export type RunResult = {
   current: CurrentNode[];
   /** What the run waits for now, or null. */
   waiting: RunWaiting;
-  /** `GET` URL of the run for API and webhook triggers (`/wh/<token>/runs/<id>`); null for runs of other triggers. */
+  /** `GET` URL of the run for API triggers (`/api/<token>/runs/<id>`); null for runs of other triggers. */
   statusUrl: string | null;
 };
 
@@ -90,7 +90,7 @@ const iso = (value: Date | string | null) => (value === null ? null : new Date(v
 
 export const isEnded = (status: string) => (ENDED_STATUSES as readonly string[]).includes(status);
 
-export const statusUrlOf = (origin: string, token: string, runId: string) => `${origin.replace(/\/$/, "")}/wh/${token}/runs/${runId}`;
+export const statusUrlOf = (origin: string, token: string, runId: string) => `${origin.replace(/\/$/, "")}/api/${token}/runs/${runId}`;
 
 export function toRunResult(row: RunRow, nodes: RunNode[], statusUrl: string | null, now: { current: CurrentNode[]; waiting: RunWaiting } = { current: [], waiting: null }): RunResult {
   const running = row.status === "running";

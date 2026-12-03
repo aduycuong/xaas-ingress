@@ -1,8 +1,10 @@
 // Ingress Worker: every way a run is started from outside goes through here.
-//   POST /wh/:token                          webhook or API trigger (token in the URL, plus its authentication)
-//   GET  /wh/:token/runs/:runId              state and result of a run of an API trigger (`?wait=`; same authentication)
-//   POST /wh/:token  + X-Xaas-Run-At         an API trigger's call kept as a scheduled run, started at that time (milestone 21)
-//   GET|DELETE /wh/:token/scheduled-runs/:id read or cancel such a scheduled run (same authentication)
+//   POST /wh/:token                          webhook trigger: starts a run in the background (token in the URL, plus its authentication)
+//   POST /api/:token/start                   API trigger: starts a run in the background (same)
+//   POST /api/:token/start + X-Xaas-Run-At   keeps the call as a scheduled run, started at that time (milestone 21)
+//   POST /api/:token/call                    API trigger: runs the workflow in the request and answers with its result (milestone 29)
+//   GET  /api/:token/runs/:runId             state and result of a run of an API trigger (`?wait=`; same authentication)
+//   GET|DELETE /api/:token/scheduled-runs/:id read or cancel such a scheduled run (same authentication)
 //   POST /internal/triggers/:id/fire         QStash schedule of a cron trigger (Upstash signature)
 //   POST /internal/scheduled-runs/:id/fire   QStash message of a scheduled run, at its time (Upstash signature)
 //   POST /internal/events/run-finished       QStash message from the runner (or the app) when a run ends (Upstash signature)
@@ -20,7 +22,8 @@
 // Database access is plain SQL: the tables are owned and migrated by the xaas-workflows app.
 
 import { Receiver } from "@upstash/qstash";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
+import { CALL_BUDGET_MS, callAnswer, failUnstartedCall, isCallable, isKeyTaken, parseIdempotencyKey, runCall, runOfKey } from "./call";
 import { sameSecret } from "./crypto";
 import { connect, databaseUrl, type Sql } from "./db";
 import { handleCallback } from "./callbacks";
@@ -29,16 +32,16 @@ import { emitSignatureValid, handleEmit } from "./emit";
 import { handleRunFinished } from "./events";
 import { handleFileApi } from "./file-api";
 import { fileEvents, fireWithFile, handleFileEvent, type FileEvent } from "./file-events";
-import { authenticate, fireTrigger, isApiTrigger, loadTriggerById, loadTriggerByToken, logTriggerEvent, prepareFire, type Call, type FireOutcome } from "./fire";
+import { authenticate, calledOn, fireTrigger, insertCallRun, isApiTrigger, loadTriggerById, loadTriggerByToken, logTriggerEvent, prepareFire, refuse, type Call, type FireOutcome, type TriggerRow } from "./fire";
 import { cancelScheduledRun, fireScheduledRun, parseRunAt, readScheduledRun, scheduleCall } from "./scheduled";
-import { deliverRunEvent, scheduleDeliveries } from "./deliveries";
+import { announceRunStarted, deliverRunEvent, scheduleDeliveries } from "./deliveries";
 import { statusUrlOf, waitForRunResult } from "./results";
 import { dispatchQueued, environmentExists, startRun, type Bindings } from "./runs";
 
 /** Largest request body accepted. The body becomes the run input. */
 const MAX_BODY_BYTES = 256 * 1024;
 
-/** Longest `?wait=` of `GET /wh/:token/runs/:runId`, in seconds. */
+/** Longest `?wait=` of `GET /api/:token/runs/:runId`, in seconds. */
 const MAX_WAIT_SECONDS = 30;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -114,9 +117,13 @@ app.onError((error, c) => {
 // The file API (milestone 24 of the app): the key of an authentication, its rate limit, then the app does the work.
 app.on(["GET", "POST"], "/v1/*", (c) => handleFileApi(c.var.sql, c.env, c.req.raw));
 
-app.post("/wh/:token", async (c) => {
+type CallContext = Context<{ Bindings: Bindings; Variables: { sql: Sql } }>;
+
+/** A call of a trigger that passed its authentication, or the answer to send back. */
+async function acceptCall(c: CallContext, route: "wh" | "api"): Promise<{ trigger: TriggerRow; token: string; url: URL; call: Call & { authenticationId: string | null } } | Response> {
   const sql = c.var.sql;
-  const trigger = await loadTriggerByToken(sql, c.req.param("token"));
+  const token = c.req.param("token") ?? "";
+  const trigger = calledOn(await loadTriggerByToken(sql, token), route);
   if (!trigger) return c.json({ error: "not_found" }, 404);
 
   // The raw text is what a signature covers: read it once, check it, then parse.
@@ -132,23 +139,30 @@ app.post("/wh/:token", async (c) => {
   if (!body.ok) return c.json({ error: body.error }, body.status);
 
   const query = Object.fromEntries(url.searchParams);
-  const api = isApiTrigger(trigger);
-  const token = c.req.param("token");
-  // An API trigger may name its environment (`?env=staging`) and where its result goes (`X-Xaas-Callback-Url`).
-  const call: Call = {
-    body: body.value,
-    headers: c.req.raw.headers,
-    query,
-    source: "webhook",
-    env: api ? (query.env ?? null) : null,
-    callbackUrl: c.req.header("x-xaas-callback-url") ?? null,
-    authenticationId,
-  };
+  // An API trigger may name its environment (`?env=staging`); both may name where its run's events go (`X-Xaas-Callback-Url`).
+  const call = { body: body.value, headers: c.req.raw.headers, query, source: "webhook" as const, env: route === "api" ? (query.env ?? null) : null, callbackUrl: c.req.header("x-xaas-callback-url") ?? null, authenticationId };
+  return { trigger, token, url, call };
+}
 
-  // `X-Xaas-Run-At` (API triggers): the call is checked now, then kept and started once at that time.
+// Webhook triggers only: the run is started in the background and its result is not returned.
+app.post("/wh/:token", async (c) => {
+  const accepted = await acceptCall(c, "wh");
+  if (accepted instanceof Response) return accepted;
+  if (c.req.header("x-xaas-run-at") !== undefined) return c.json({ error: "run_at_needs_an_api_trigger" }, 400);
+  const { body: out, status } = answer(await fireTrigger(c.var.sql, c.env, accepted.trigger, accepted.call));
+  return c.json(out, status);
+});
+
+// An API trigger starts a run in the background; the caller reads its result with `statusUrl`.
+app.post("/api/:token/start", async (c) => {
+  const sql = c.var.sql;
+  const accepted = await acceptCall(c, "api");
+  if (accepted instanceof Response) return accepted;
+  const { trigger, token, url, call } = accepted;
+
+  // `X-Xaas-Run-At`: the call is checked now, then kept and started once at that time.
   const runAtHeader = c.req.header("x-xaas-run-at");
   if (runAtHeader !== undefined) {
-    if (!api) return c.json({ error: "run_at_needs_an_api_trigger" }, 400);
     const runAt = parseRunAt(runAtHeader);
     if (!runAt.ok) return c.json({ status: "rejected", reason: runAt.error }, 422);
     const prepared = await prepareFire(sql, trigger, call);
@@ -157,18 +171,74 @@ app.post("/wh/:token", async (c) => {
       return c.json(out, status);
     }
     const origin = c.env.PUBLIC_URL?.replace(/\/$/, "") || url.origin;
-    const scheduled = await scheduleCall(sql, c.env, trigger, { prepared, body: body.value, runAt: runAt.at, authenticationId, origin });
-    return c.json({ status: "scheduled", scheduledRunId: scheduled.id, runAt: scheduled.runAt.toISOString(), statusUrl: `${url.origin}/wh/${token}/scheduled-runs/${scheduled.id}` }, 202);
+    const scheduled = await scheduleCall(sql, c.env, trigger, { prepared, body: call.body, runAt: runAt.at, authenticationId: call.authenticationId, origin });
+    return c.json({ status: "scheduled", scheduledRunId: scheduled.id, runAt: scheduled.runAt.toISOString(), statusUrl: `${url.origin}/api/${token}/scheduled-runs/${scheduled.id}` }, 202);
   }
 
-  const outcome = await fireTrigger(sql, c.env, trigger, call);
-  const { body: out, status } = answer(outcome, api ? (runId) => statusUrlOf(url.origin, token, runId) : undefined);
+  const { body: out, status } = answer(await fireTrigger(sql, c.env, trigger, call), (runId) => statusUrlOf(url.origin, token, runId));
+  return c.json(out, status);
+});
+
+// An API trigger runs its workflow inside this request and answers with the result (`call.ts`).
+app.post("/api/:token/call", async (c) => {
+  const sql = c.var.sql;
+  const deadline = Date.now() + CALL_BUDGET_MS;
+  const accepted = await acceptCall(c, "api");
+  if (accepted instanceof Response) return accepted;
+  const { trigger, token, url, call } = accepted;
+  if (c.req.header("x-xaas-run-at") !== undefined) return c.json({ error: "run_at_needs_start" }, 400);
+  const idempotency = parseIdempotencyKey(c.req.header("idempotency-key"));
+  if (!idempotency.ok) return c.json({ error: "invalid_idempotency_key" }, 400);
+  if (!c.env.RUNNER || !c.env.CALLBACK_SIGNING_KEY) return c.json({ error: "call_not_configured" }, 503);
+
+  const refused = (outcome: FireOutcome) => {
+    const { body: out, status } = answer(outcome);
+    return c.json(out, status);
+  };
+  const prepared = await prepareFire(sql, trigger, call);
+  if (prepared.kind !== "ready") return refused(prepared);
+
+  /** The run a repeated key already started: its result, waited for while the time lasts. */
+  const repeated = async () => {
+    if (!idempotency.key) return null;
+    const known = await runOfKey(sql, trigger.id, idempotency.key, { body: call.body, env: prepared.runEnv });
+    if (!known) return null;
+    if (!known.same) return c.json({ status: "rejected", reason: "idempotency_key_reused" }, 422);
+    const statusUrl = statusUrlOf(url.origin, token, known.runId);
+    const result = await waitForRunResult(sql, { triggerId: trigger.id, runId: known.runId, statusUrl, seconds: Math.max(0, Math.floor((deadline - Date.now()) / 1000)) });
+    if (!result) return null;
+    const { body: out, status } = callAnswer({ runId: result.runId, no: result.no, statusUrl }, result);
+    return c.json(out, status);
+  };
+  const before = await repeated();
+  if (before) return before;
+
+  if (!trigger.call_enabled) return refused(await refuse(sql, trigger, prepared, { kind: "skipped", reason: "call_not_enabled" }));
+  if (!(await isCallable(sql, prepared.versionId))) return refused(await refuse(sql, trigger, prepared, { kind: "skipped", reason: "workflow_not_callable" }));
+
+  let created: Awaited<ReturnType<typeof insertCallRun>>;
+  try {
+    created = await insertCallRun(sql, trigger, prepared, { authenticationId: call.authenticationId, idempotencyKey: idempotency.key });
+  } catch (error) {
+    const other = isKeyTaken(error) ? await repeated() : null;
+    if (other) return other;
+    throw error;
+  }
+  if (created.kind !== "created") return refused(created);
+
+  const { runId, no } = created;
+  const running = runCall(c.env, runId, deadline - Date.now());
+  // The run goes on for a while when the caller hangs up.
+  c.executionCtx.waitUntil(running);
+  const [outcome] = await Promise.all([running, announceRunStarted(sql, c.env, runId)]);
+  if (!outcome) await failUnstartedCall(sql, runId);
+  const { body: out, status } = callAnswer({ runId, no, statusUrl: statusUrlOf(url.origin, token, runId) }, outcome);
   return c.json(out, status);
 });
 
 // The state and result of a run an API trigger started. `?wait=<1-30>` holds the answer until the run ends or that many
 // seconds pass. Same authentication as a call: bearer, or HMAC over `<timestamp>.GET.<path>.` (an empty body; `authenticate`).
-app.get("/wh/:token/runs/:runId", async (c) => {
+app.get("/api/:token/runs/:runId", async (c) => {
   const sql = c.var.sql;
   const token = c.req.param("token");
   const runId = c.req.param("runId");
@@ -187,7 +257,7 @@ app.get("/wh/:token/runs/:runId", async (c) => {
 });
 
 // A scheduled run of an API trigger, read or cancelled by its caller with the trigger's authentication (HMAC signs an empty body).
-app.on(["GET", "DELETE"], "/wh/:token/scheduled-runs/:id", async (c) => {
+app.on(["GET", "DELETE"], "/api/:token/scheduled-runs/:id", async (c) => {
   const sql = c.var.sql;
   const token = c.req.param("token");
   const id = c.req.param("id");
