@@ -24,6 +24,8 @@ export type Bindings = {
   CALLBACK_SIGNING_KEY?: string;
   /** Public URL of the runner Worker, without a trailing slash. */
   RUNNER_URL: string;
+  /** The runner, for `POST /api/:token/call` (`call.ts`). */
+  RUNNER?: { fetch: (input: string, init?: RequestInit) => Promise<Response> };
   /** Shared with the xaas-workflows app for `POST /runs` and the internal calls the app makes. */
   INGRESS_API_TOKEN?: string;
   /** Optional second token, accepted next to the first while the token is rotated: set it, switch the app, then move it into INGRESS_API_TOKEN. */
@@ -88,6 +90,10 @@ export type NewRun = {
   callbackUrl?: string | null;
   /** The scheduled run that starts it (`runs.scheduled_run_id`, unique: a scheduled run never makes two runs). */
   scheduledRunId?: string | null;
+  /** `call`: run inside the request (`call.ts`), never handed to Upstash. */
+  mode?: "background" | "call";
+  /** `Idempotency-Key` of a call. */
+  idempotencyKey?: string | null;
 };
 
 export type InsertedRun = { runId: string; no: number; dispatched: boolean };
@@ -156,10 +162,10 @@ export async function insertRun(sql: Sql, run: NewRun): Promise<InsertedRun | nu
       ), counter as (
         update workspaces set run_counter = run_counter + 1 where id = ${run.workspaceId} and exists (select 1 from ok) returning run_counter
       )
-      insert into runs (id, no, workspace_id, workflow_id, workflow_version_id, trigger_id, trigger_type, authentication_id, input, trigger_data, triggered_by, retry_of, cause_run_id, cause_file_id, scheduled_run_id, env, test, dispatched_at)
+      insert into runs (id, no, workspace_id, workflow_id, workflow_version_id, trigger_id, trigger_type, authentication_id, input, trigger_data, triggered_by, retry_of, cause_run_id, cause_file_id, scheduled_run_id, mode, idempotency_key, env, test, dispatched_at)
       select ${runId}, counter.run_counter, ${run.workspaceId}, ${run.workflowId}, ${run.workflowVersionId}, ${run.triggerId}::uuid,
         ${run.triggerType}, ${run.authenticationId ?? null}::uuid, ${JSON.stringify(run.input)}::jsonb, ${run.triggerData ? JSON.stringify(run.triggerData) : null}::jsonb, ${run.triggeredBy ?? null}::uuid, ${run.retryOf ?? null}::uuid, ${run.causeRunId ?? null}::uuid, ${run.causeFileId ?? null}::uuid, ${run.scheduledRunId ?? null}::uuid,
-        ${run.env ?? "production"}, ${run.test ? JSON.stringify(run.test) : null}::jsonb, case when not (select f from full_) then now() end
+        ${run.mode ?? "background"}, ${run.idempotencyKey ?? null}, ${run.env ?? "production"}, ${run.test ? JSON.stringify(run.test) : null}::jsonb, case when not (select f from full_) then now() end
       from counter
       returning id, no, dispatched_at`,
     // The URL the call named for its run's events, kept as a waiting `run.started` delivery (released when the run starts,

@@ -18,7 +18,7 @@ test("a node as the caller sees it: graph id, label, status, times; the error ke
 
 test("a run as its caller sees it", () => {
   const url = statusUrlOf("https://ingress.xaas.im/", "tok", row.id);
-  assert.equal(url, `https://ingress.xaas.im/wh/tok/runs/${row.id}`);
+  assert.equal(url, `https://ingress.xaas.im/api/tok/runs/${row.id}`);
   assert.deepEqual(toRunResult(row, nodes, url), {
     runId: row.id, no: 42, version: 3, status: "succeeded", env: "production", createdAt: "2026-11-26T08:00:00.000Z", startedAt: "2026-11-26T08:00:01.000Z", finishedAt: "2026-11-26T08:00:12.000Z", output: { ok: true }, error: null, nodes, current: [], waiting: null, statusUrl: url,
   });
@@ -30,7 +30,7 @@ test("a run as its caller sees it", () => {
 
 test("an event carries its meta and the run with its nodes; a too large output is left out", () => {
   const meta = { event: "run.finished" as const, seq: 2, deliveryId: "d1", occurredAt: "2026-11-27T09:14:09.000Z", endpoint: "cb1", workflow: { id: "w1", slug: "lead-sync" }, triggerId: null };
-  const result = toRunResult(row, nodes, "https://i/wh/t/runs/r");
+  const result = toRunResult(row, nodes, "https://i/api/t/runs/r");
   assert.deepEqual(JSON.parse(deliveryBody(meta, result)), { ...meta, run: result });
   const big = toRunResult({ ...row, output: { text: "x".repeat(MAX_DELIVERY_OUTPUT_BYTES) } }, nodes, null);
   const body = JSON.parse(deliveryBody(meta, big));

@@ -141,7 +141,7 @@ export async function deliverRunEvent(sql: Sql, env: Bindings, params: { deliver
 
   const running = row.status === "running";
   const [nodes, now] = await Promise.all([loadRunNodes(sql, row.run_id), running ? loadWhereRunIs(sql, row.run_id) : Promise.resolve({ current: [], waiting: null })]);
-  const statusUrl = row.webhook_token && (row.trigger_type === "api" || row.trigger_type === "webhook") ? statusUrlOf(params.ingressOrigin, row.webhook_token, row.run_id) : null;
+  const statusUrl = row.webhook_token && row.trigger_type === "api" ? statusUrlOf(params.ingressOrigin, row.webhook_token, row.run_id) : null;
   const run = toRunResult({ ...row, id: row.run_id } as RunRow, nodes, statusUrl, now);
   const body = deliveryBody(
     { event: row.event, seq: Number(row.seq), deliveryId: row.id, occurredAt: new Date(row.occurred_at).toISOString(), endpoint: row.callback_id ?? null, workflow: { id: row.workflow_id, slug: row.workflow_slug }, triggerId: row.trigger_id ?? null },
