@@ -41,6 +41,9 @@ export type Bindings = {
   FACEBOOK_WEBHOOK_VERIFY_TOKEN?: string;
   /** Days ahead a scheduled run's QStash message may be published (the plan's longest delay; 7 when unset). Later ones wait for the app's sweep. */
   QSTASH_MAX_DELAY_DAYS?: string;
+  /** Upstash Redis of the credit balance (milestone 32, same as the app): a workspace at 0 credits starts no run. Unset: no check. */
+  UPSTASH_REDIS_REST_URL?: string;
+  UPSTASH_REDIS_REST_TOKEN?: string;
 };
 
 /** Route of the runner. A runner change that reorders or renames steps comes with a new route. */

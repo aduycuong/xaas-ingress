@@ -1,5 +1,6 @@
 // Firing a trigger: the checks every call goes through, in order, and a record of what happened.
 
+import { hasCredits, type CreditEnv } from "./credits";
 import { decryptSecret } from "./crypto";
 import { resolveCallbackTarget } from "./callback-target";
 import { validateInput, type InputProblem } from "./input-schema";
@@ -45,7 +46,7 @@ export type TriggerRow = {
 
 export type FireOutcome =
   | { kind: "started"; runId: string; no: number; queued: boolean }
-  | { kind: "rejected"; reason: "invalid_signature" | "missing_auth" | "stale_signature" | "filter_not_matched" | "rate_limited" | "queue_full" | "workflow_full" | "unknown_environment" | "callback_url_not_allowed" | "callback_needs_secret"; status: 401 | 422 | 429 }
+  | { kind: "rejected"; reason: "invalid_signature" | "missing_auth" | "stale_signature" | "filter_not_matched" | "rate_limited" | "queue_full" | "workflow_full" | "unknown_environment" | "callback_url_not_allowed" | "callback_needs_secret" | "credits_exhausted"; status: 401 | 402 | 422 | 429 }
   /** The input (after the mapping) does not fit the input schema of the published version. */
   | { kind: "rejected"; reason: "invalid_input"; status: 422; problems: InputProblem[] }
   | { kind: "skipped"; reason: "call_not_enabled" | "workflow_not_callable" | "trigger_disabled" | "workflow_not_active" | "already_running" | "loop_detected" };
@@ -197,7 +198,7 @@ export type PreparedFire = { kind: "ready"; versionId: string; input: Record<str
  * callback URL, filter, input mapping, input schema. A call that fails one is recorded and its outcome returned. Used by
  * `fireTrigger`, and by an API call with `X-Xaas-Run-At` before it is kept as a scheduled run.
  */
-export async function prepareFire(sql: Sql, trigger: TriggerRow, call: Call): Promise<PreparedFire | FireOutcome> {
+export async function prepareFire(sql: Sql, trigger: TriggerRow, call: Call, env: CreditEnv): Promise<PreparedFire | FireOutcome> {
   // The raw call: what `{{ trigger… }}` reads in the filter, the mapping and (stored with the run) the workflow. A call that
   // starts no run keeps it on its trigger event instead, except a rate-limited one (a flood is not worth storing).
   const triggerData: CallParts = { body: call.body, headers: call.headers ? safeHeaders(call.headers) : {}, query: call.query ?? {}, ...(trigger.type === "cron" ? { scheduledAt: new Date().toISOString() } : {}) };
@@ -205,13 +206,15 @@ export async function prepareFire(sql: Sql, trigger: TriggerRow, call: Call): Pr
     await logTriggerEvent(sql, trigger, "skipped", reason, null, { payload: triggerData });
     return { kind: "skipped", reason };
   };
-  const reject = async (reason: Exclude<Extract<FireOutcome, { kind: "rejected" }>["reason"], "invalid_input">, status: 401 | 422 | 429): Promise<FireOutcome> => {
+  const reject = async (reason: Exclude<Extract<FireOutcome, { kind: "rejected" }>["reason"], "invalid_input">, status: 401 | 402 | 422 | 429): Promise<FireOutcome> => {
     await logTriggerEvent(sql, trigger, "rejected", reason, null, reason === "rate_limited" ? {} : { payload: triggerData });
     return { kind: "rejected", reason, status };
   };
 
   if (!trigger.enabled) return skip("trigger_disabled");
   if (trigger.workflow_status !== "active" || !trigger.current_version_id) return skip("workflow_not_active");
+  // No credits left: no run (the node run fees could not be paid anyway).
+  if (!(await hasCredits(sql, env, trigger.workspace_id))) return reject("credits_exhausted", 402);
 
   const http = call.source === "webhook";
   // The rate limit of the authentication counts the calls of every trigger that uses it, and its file API calls.
@@ -282,7 +285,7 @@ export async function refuse<T extends Extract<FireOutcome, { kind: "rejected" |
 
 /** Everything after authentication (`prepareFire`), then the run under the workflow's concurrency. Every outcome is recorded. */
 export async function fireTrigger(sql: Sql, env: Bindings, trigger: TriggerRow, call: Call): Promise<FireOutcome> {
-  const prepared = await prepareFire(sql, trigger, call);
+  const prepared = await prepareFire(sql, trigger, call, env);
   if (prepared.kind !== "ready") return prepared;
   const { versionId, input, runEnv, triggerData, callbackUrl } = prepared;
   const skip = async (reason: Extract<FireOutcome, { kind: "skipped" }>["reason"]): Promise<FireOutcome> => {

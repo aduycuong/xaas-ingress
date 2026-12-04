@@ -36,6 +36,7 @@ import { authenticate, calledOn, fireTrigger, insertCallRun, isApiTrigger, loadT
 import { cancelScheduledRun, fireScheduledRun, parseRunAt, readScheduledRun, scheduleCall } from "./scheduled";
 import { announceRunStarted, deliverRunEvent, scheduleDeliveries } from "./deliveries";
 import { statusUrlOf, waitForRunResult } from "./results";
+import { hasCredits } from "./credits";
 import { dispatchQueued, environmentExists, startRun, type Bindings } from "./runs";
 
 /** Largest request body accepted. The body becomes the run input. */
@@ -83,7 +84,7 @@ function hasApiToken(env: Bindings, header: string | undefined): boolean {
 }
 
 /** The HTTP answer for what firing a trigger did. `statusUrl`: an API trigger's call, where the caller reads the result. */
-function answer(outcome: FireOutcome, statusUrl?: (runId: string) => string): { body: Record<string, unknown>; status: 200 | 202 | 401 | 409 | 422 | 429 } {
+function answer(outcome: FireOutcome, statusUrl?: (runId: string) => string): { body: Record<string, unknown>; status: 200 | 202 | 401 | 402 | 409 | 422 | 429 } {
   if (outcome.kind === "started") return { body: { status: outcome.queued ? "queued" : "accepted", runId: outcome.runId, no: outcome.no, ...(statusUrl ? { statusUrl: statusUrl(outcome.runId) } : {}) }, status: 202 };
   if (outcome.kind === "rejected") {
     if (outcome.reason === "filter_not_matched") return { body: { status: "ignored", reason: outcome.reason }, status: 200 };
@@ -165,7 +166,7 @@ app.post("/api/:token/start", async (c) => {
   if (runAtHeader !== undefined) {
     const runAt = parseRunAt(runAtHeader);
     if (!runAt.ok) return c.json({ status: "rejected", reason: runAt.error }, 422);
-    const prepared = await prepareFire(sql, trigger, call);
+    const prepared = await prepareFire(sql, trigger, call, c.env);
     if (prepared.kind !== "ready") {
       const { body: out, status } = answer(prepared);
       return c.json(out, status);
@@ -195,7 +196,7 @@ app.post("/api/:token/call", async (c) => {
     const { body: out, status } = answer(outcome);
     return c.json(out, status);
   };
-  const prepared = await prepareFire(sql, trigger, call);
+  const prepared = await prepareFire(sql, trigger, call, c.env);
   if (prepared.kind !== "ready") return refused(prepared);
 
   /** The run a repeated key already started: its result, waited for while the time lasts. */
@@ -534,6 +535,8 @@ app.post("/runs", async (c) => {
   if (!workflow) return c.json({ error: "not_found" }, 404);
   if (!(await environmentExists(sql, workflow.workspace_id, env))) return c.json({ error: "unknown_environment" }, 400);
   if (!workflow.current_version_id && !test) return c.json({ error: "workflow_not_published" }, 409);
+  // No credits left: no run. An editor test still starts: it pays no node run fee, and a built-in key call is refused on its own.
+  if (!test && !(await hasCredits(sql, c.env, workflow.workspace_id))) return c.json({ error: "credits_exhausted" }, 402);
   if (versionId) {
     const [version] = await sql`select 1 as ok from workflow_versions where id = ${versionId} and workflow_id = ${workflowId} and status = ${test ? "draft" : "published"}`;
     if (!version) return c.json({ error: "version_not_found" }, 404);
