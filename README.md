@@ -63,6 +63,7 @@ npx wrangler secret put INGRESS_API_TOKEN
 | `QSTASH_TOKEN`, `QSTASH_CURRENT_SIGNING_KEY`, `QSTASH_NEXT_SIGNING_KEY` | Upstash console, mục QStash; cùng tài khoản QStash với runner |
 | `INGRESS_API_TOKEN` | Tự sinh một chuỗi ngẫu nhiên dài; đặt cùng giá trị vào `.env` của app |
 | `CALLBACK_SIGNING_KEY` | Cùng giá trị với runner: kiểm `callback_url` của node Async (`POST /callbacks/:nodeRunId/:attempt`) |
+| `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN` | Redis của số dư credit (cột mốc 32), cùng giá trị với app. Số dư ≤ 0 thì không tạo run: trigger, API trả `402 { "status": "rejected", "reason": "credits_exhausted" }`, `POST /runs` trả `402 { "error": "credits_exhausted" }`, scheduled run thành `not_started`. Test trong editor không bị chặn. Thiếu thì không kiểm |
 | `QSTASH_URL` (tùy chọn) | Chỉ khi QStash của bạn không ở endpoint mặc định (theo vùng) |
 | `QSTASH_MAX_DELAY_DAYS` (tùy chọn, var) | Số ngày tối đa publish trước message của scheduled run (delay dài nhất của gói QStash: Free 7, Pay as you go 365); mặc định 7, xa hơn thì sweep của app publish sau. Cùng giá trị với app |
 

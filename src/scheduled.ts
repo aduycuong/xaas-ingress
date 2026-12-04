@@ -4,6 +4,7 @@
 // The `scheduled_runs` row is what counts: the message only wakes it, and a sweep of the app publishes what is not yet.
 
 import { Client } from "@upstash/qstash";
+import { hasCredits } from "./credits";
 import { type PreparedFire, type TriggerRow, fireTrigger, inputSchemaOf, loadTriggerById, logTriggerEvent } from "./fire";
 import { validateInput, type InputProblem } from "./input-schema";
 import { type Bindings, type Sql, environmentExists, startRun } from "./runs";
@@ -147,6 +148,7 @@ export async function fireScheduledRun(sql: Sql, env: Bindings, id: string): Pro
     const [workflow] = await sql`select status, current_version_id, max_active_runs, queue_cap from workflows where id = ${row.workflow_id}::uuid`;
     if (!workflow || workflow.status !== "active" || !workflow.current_version_id) return await notStarted("workflow_not_active");
     if (!(await environmentExists(sql, row.workspace_id, row.env))) return await notStarted("unknown_environment");
+    if (!(await hasCredits(sql, env, row.workspace_id))) return await notStarted("credits_exhausted");
     const input = row.input ?? {};
     const problems = validateInput(await inputSchemaOf(sql, String(workflow.current_version_id)), input);
     if (problems.length) return await notStarted("invalid_input", problems);

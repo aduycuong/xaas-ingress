@@ -14,3 +14,6 @@ INGRESS_API_TOKEN=
 # APP_URL=
 # Checks the callback URLs of async nodes (same value as the runner).
 CALLBACK_SIGNING_KEY=
+# Credit balance (milestone 32): the same Upstash Redis as the app. A workspace at 0 credits starts no run. Unset: no check.
+UPSTASH_REDIS_REST_URL=
+UPSTASH_REDIS_REST_TOKEN=
