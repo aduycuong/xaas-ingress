@@ -10,6 +10,7 @@
 //   POST /internal/events/run-finished       QStash message from the runner (or the app) when a run ends (Upstash signature)
 //   POST /internal/events/run-node           QStash message from the runner: the run reached another node (at most every 5 s per run)
 //   POST /internal/events/emit               node `core.emit_event` of a run: start the `custom` triggers of the name (signed by the runner)
+//   POST /internal/events/system             a platform event of a workspace (`credits.low`): its `custom` triggers (signed by the app)
 //   POST /internal/callbacks/deliver         QStash: one attempt to POST an event of a run to a status callback (Upstash signature)
 //   POST /triggers/:id/fire                  "Fire now" from the xaas-workflows app (bearer token)
 //   POST /dispatch-queued                    the app's sweep: start queued runs whose workflow has a free slot (bearer token)
@@ -28,7 +29,7 @@ import { sameSecret } from "./crypto";
 import { connect, databaseUrl, type Sql } from "./db";
 import { handleCallback } from "./callbacks";
 import { emitConnectionEvent, facebookEvents, facebookSignatureValid, learnTelegramChat, sha256Hex, telegramChatOf, telegramEvent, touchSubscription } from "./connection-events";
-import { emitSignatureValid, handleEmit } from "./emit";
+import { emitSignatureValid, handleEmit, handleSystemEvent, SYSTEM_EVENTS, type SystemEvent } from "./emit";
 import { handleRunFinished } from "./events";
 import { handleFileApi } from "./file-api";
 import { fileEvents, fireWithFile, handleFileEvent, type FileEvent } from "./file-events";
@@ -374,6 +375,29 @@ app.post("/internal/events/emit", async (c) => {
   if (!isRecord(payload)) return c.json({ error: "payload_must_be_a_json_object" }, 400);
   const answer = await handleEmit(c.var.sql, c.env, { runId, nodeRunId, event, payload });
   return answer ? c.json(answer) : c.json({ error: "not_found" }, 404);
+});
+
+// A platform event about a workspace (milestone 32.11: `credits.low`, `credits.exhausted`), signed by the app with
+// CALLBACK_SIGNING_KEY: start the workspace's `custom` triggers of that name.
+app.post("/internal/events/system", async (c) => {
+  if (!c.env.CALLBACK_SIGNING_KEY) return c.json({ error: "signing_key_not_configured" }, 503);
+  const raw = await c.req.text();
+  if (raw.length > 64 * 1024) return c.json({ error: "payload_too_large" }, 413);
+  if (!(await emitSignatureValid(c.env.CALLBACK_SIGNING_KEY, c.req.header("x-xaas-timestamp"), c.req.header("x-xaas-signature"), raw))) return c.json({ error: "invalid_signature" }, 401);
+  let message: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed)) return c.json({ error: "body_must_be_a_json_object" }, 400);
+    message = parsed;
+  } catch {
+    return c.json({ error: "invalid_json" }, 400);
+  }
+  const { workspaceId, event, id, payload } = message;
+  if (typeof workspaceId !== "string" || !UUID.test(workspaceId)) return c.json({ error: "workspace_id_must_be_a_uuid" }, 400);
+  if (typeof event !== "string" || !(SYSTEM_EVENTS as readonly string[]).includes(event)) return c.json({ error: "unknown_event" }, 400);
+  if (typeof id !== "string" || !/^[A-Za-z0-9._:-]{1,120}$/.test(id)) return c.json({ error: "invalid_id" }, 400);
+  if (!isRecord(payload)) return c.json({ error: "payload_must_be_a_json_object" }, 400);
+  return c.json(await handleSystemEvent(c.var.sql, c.env, { workspaceId, event: event as SystemEvent, id, payload }));
 });
 
 app.post("/internal/events/file", async (c) => {
