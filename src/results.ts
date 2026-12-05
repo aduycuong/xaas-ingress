@@ -9,7 +9,8 @@ export const ENDED_STATUSES = ["succeeded", "failed", "cancelled"] as const;
  * One node the run reached. `id` is the node's id in the graph of the run's version (`definition.nodes[].id`, as the
  * integration guide of that version lists it), `label` its name there. Nodes the run has not reached (or never will, on a
  * branch not taken) are not listed. No output: only the run's own `output` leaves XAAS. A node inside a For each loop is
- * listed once per item, with `iteration` (the item's index, from 0).
+ * listed once per item, with `iteration` (the item's index, from 0); a node of a Loop until's round once per round
+ * (`iteration`: the round − 1), and the Loop and its Until also once per round besides their own entry.
  */
 export type RunNode = {
   id: string;
