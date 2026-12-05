@@ -21,10 +21,10 @@ function creditRedis(env: CreditEnv): CreditRedis | null {
  */
 async function ledgerBalance(sql: Sql, workspaceId: string): Promise<number> {
   const [row] = await sql`
-    select coalesce(b.added_micro_credits, 0) - coalesce(b.used_micro_credits, 0)
-      + coalesce((select sum(c.micro_credits) from credit_entries c
+    select coalesce(b.added_micro_usd, 0) - coalesce(b.used_micro_usd, 0)
+      + coalesce((select sum(c.micro_usd) from credit_entries c
           where c.workspace_id = w.id and c.id >= coalesce(b.through_id, '00000000-0000-0000-0000-000000000000'::uuid)), 0)
-      - coalesce((select sum(u.micro_credits) from usage_events u
+      - coalesce((select sum(u.micro_usd) from usage_events u
           where u.workspace_id = w.id and u.id >= coalesce(b.through_id, '00000000-0000-0000-0000-000000000000'::uuid)), 0) as balance
     from (select ${workspaceId}::uuid as id) w
     left join credit_balances b on b.workspace_id = w.id`;
