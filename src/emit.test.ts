@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { emitBody, emitSignatureValid, resultOf, signEmit } from "./emit";
+import { emitBody, emitSignatureValid, resultOf, signEmit, SYSTEM_EVENTS, systemEventBody } from "./emit";
 
 /** The same vector is in `runner/src/emit-event.test.ts`: both sides sign alike. */
 const VECTOR = { key: "secret", timestamp: 1764310000, body: '{"a":1}', signature: "bW-mNGI8Bdj6V8wJPlge65DTe9JZRcb_DpfB4MLXTGY" };
@@ -38,4 +38,10 @@ test("result: started, refused or skipped, as the node reports it", () => {
   assert.deepEqual(resultOf({ kind: "rejected", reason: "filter_not_matched", status: 422 }), { outcome: "rejected", reason: "filter_not_matched", run: null });
   assert.deepEqual(resultOf({ kind: "rejected", reason: "invalid_input", status: 422, problems: [] }), { outcome: "rejected", reason: "invalid_input", run: null, problems: [] });
   assert.deepEqual(resultOf({ kind: "skipped", reason: "workflow_not_active" }), { outcome: "skipped", reason: "workflow_not_active", run: null });
+});
+
+test("a platform event's body names its source, not a run", () => {
+  const body = systemEventBody({ workspaceId: "w", event: "credits.low", id: "credits.low:w:1", payload: { balance: 42 } }, "staging", "2026-12-05T00:00:00.000Z");
+  assert.deepEqual(body, { event: "credits.low", id: "credits.low:w:1", emitted_at: "2026-12-05T00:00:00.000Z", env: "staging", payload: { balance: 42 }, source: { system: "credits" } });
+  assert.ok(SYSTEM_EVENTS.includes("credits.exhausted"));
 });

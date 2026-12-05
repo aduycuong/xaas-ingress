@@ -119,3 +119,50 @@ export async function handleEmit(sql: Sql, env: Bindings, message: EmitMessage):
   }
   return answer;
 }
+
+/** Events the platform emits about a workspace (milestone 32.11): only these names are taken from the app. */
+export const SYSTEM_EVENTS = ["credits.low", "credits.exhausted"] as const;
+export type SystemEvent = (typeof SYSTEM_EVENTS)[number];
+
+/** A platform event: `id` is the same each time it is sent again (one crossing of a line), so it starts a trigger once. */
+export type SystemEventMessage = { workspaceId: string; event: SystemEvent; id: string; payload: Record<string, unknown> };
+
+/** What a run started by a platform event receives as `{{ trigger.body… }}`: like a run's, with `source.system`. */
+export function systemEventBody(message: SystemEventMessage, env: string, emittedAt: string) {
+  return { event: message.event, id: message.id, emitted_at: emittedAt, env, payload: message.payload, source: { system: message.event.split(".")[0] } };
+}
+
+/**
+ * Fires the `custom` triggers of a workspace that listen to a platform event (`credits.low`), signed by the app with
+ * CALLBACK_SIGNING_KEY. The event is about the workspace, not one environment: each trigger starts its run in its own.
+ */
+export async function handleSystemEvent(sql: Sql, env: Bindings, message: SystemEventMessage): Promise<Omit<EmitAnswer, "env">> {
+  const triggers = (await sql`
+    select t.id, t.name, t.type, t.enabled, t.workspace_id, t.workflow_id, t.filter, t.input_mapping,
+      t.env, t.event_type, w.status as workflow_status, w.current_version_id, w.slug as workflow_slug, w.name as workflow_name,
+      t.when_full, w.max_active_runs, w.queue_cap
+    from triggers t join workflows w on w.id = t.workflow_id
+    where t.workspace_id = ${message.workspaceId}::uuid and t.type = 'event' and t.enabled and t.event_type = 'custom'
+      and t.event_name = ${message.event}
+    order by t.created_at`) as unknown as (TriggerRow & { name: string; workflow_slug: string; workflow_name: string; env: string | null })[];
+
+  const answer: Omit<EmitAnswer, "env"> = { event: message.event, id: message.id, started: 0, triggers: [] };
+  const emittedAt = new Date().toISOString();
+  for (const trigger of triggers) {
+    const about = { trigger: { id: trigger.id, name: trigger.name }, workflow: { id: trigger.workflow_id, slug: trigger.workflow_slug, name: trigger.workflow_name } };
+    // Sent again (the app's answer was lost): report the run it already started.
+    const [already] = await sql`
+      select id, no, dispatched_at from runs where trigger_id = ${trigger.id}::uuid and (trigger_data #>> '{body,id}') = ${message.id}
+        and created_at > now() - interval '7 days' limit 1`;
+    if (already) {
+      answer.triggers.push({ ...about, outcome: "fired", reason: "already_started", run: { id: String(already.id), no: Number(already.no), queued: already.dispatched_at == null } });
+      answer.started++;
+      continue;
+    }
+    const body = systemEventBody(message, trigger.env ?? "production", emittedAt);
+    const result = resultOf(await fireTrigger(sql, env, trigger, { body, source: "event" }));
+    if (result.outcome === "fired") answer.started++;
+    answer.triggers.push({ ...about, ...result });
+  }
+  return answer;
+}
