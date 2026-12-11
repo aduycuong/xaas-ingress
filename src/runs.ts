@@ -185,31 +185,134 @@ export async function insertRun(sql: Sql, run: NewRun): Promise<InsertedRun | nu
   return row ? { runId: row.id, no: Number(row.no), dispatched: row.dispatched_at !== null } : null;
 }
 
-/** Starts the run on Upstash. If that fails the run is marked failed and the error is thrown. */
-export async function handToRunner(sql: Sql, env: Bindings, runId: string): Promise<void> {
-  try {
-    const client = new Client({ token: env.QSTASH_TOKEN, baseUrl: env.QSTASH_URL || undefined });
-    const { workflowRunId } = await client.trigger({
-      url: `${env.RUNNER_URL.replace(/\/$/, "")}${RUNNER_ROUTE}`,
-      workflowRunId: runId,
-      body: { runId },
-    });
-    await sql`update runs set engine_run_id = ${workflowRunId} where id = ${runId}`;
-  } catch (error) {
-    const failure = JSON.stringify({ code: "TRIGGER_FAILED", message: "The run could not be handed to the runner." });
-    await sql`update runs set status = 'failed', error = ${failure}::jsonb, finished_at = now() where id = ${runId}`;
-    throw error;
+/** Longest wait for one answer of Upstash. Its client has no timeout of its own, so a call that hangs would wait forever. */
+export const ENGINE_TIMEOUT_MS = 8_000;
+/** Calls to start a run before it is left to the stranded sweep (`rescueStranded`). */
+const ENGINE_ATTEMPTS = 2;
+
+/** Thrown by `withTimeout` when the promise did not settle in time: the call may still have reached the other side. */
+export class EngineTimeout extends Error {
+  constructor(ms: number) {
+    super(`No answer from Upstash within ${ms} ms.`);
+    this.name = "EngineTimeout";
   }
+}
+
+/** The promise, or an `EngineTimeout` after `ms`. The call behind it is not aborted (the Upstash client takes no signal). */
+export function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new EngineTimeout(ms)), ms);
+  });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
+/** What `handToRunner` needs of Upstash: start a run, and find one started before (its engine run id, or null). */
+export type Engine = {
+  trigger(runId: string): Promise<string>;
+  find(runId: string): Promise<string | null>;
+};
+
+/** The Upstash Workflow client behind `Engine`. The engine run id is `wfr_<runId>`, so a run is never started under two ids. */
+export function upstashEngine(env: Bindings): Engine {
+  const client = new Client({ token: env.QSTASH_TOKEN, baseUrl: env.QSTASH_URL || undefined });
+  return {
+    async trigger(runId) {
+      const { workflowRunId } = await client.trigger({ url: `${env.RUNNER_URL.replace(/\/$/, "")}${RUNNER_ROUTE}`, workflowRunId: runId, body: { runId } });
+      return workflowRunId;
+    },
+    async find(runId) {
+      const { runs } = await client.logs({ filter: { workflowRunId: `wfr_${runId}` }, count: 1 });
+      return runs[0]?.workflowRunId ?? null;
+    },
+  };
+}
+
+/**
+ * `handed`: Upstash has the run. `failed`: Upstash refused it (the run is failed). `unknown`: no answer in time, so the
+ * run may or may not have reached Upstash; it stays dispatched without an engine run id for `rescueStranded`.
+ */
+export type HandOutcome = { kind: "handed"; engineRunId: string } | { kind: "failed"; error: unknown } | { kind: "unknown"; error: unknown };
+
+/**
+ * Starts the run on Upstash, each call bounded by `timeoutMs`. A call without an answer may have reached Upstash, so
+ * before calling again it looks the run up, and never starts it twice. A refusal is final. Pure apart from the engine.
+ */
+export async function deliverToEngine(engine: Engine, runId: string, options: { attempts?: number; timeoutMs?: number; lookFirst?: boolean } = {}): Promise<HandOutcome> {
+  const attempts = options.attempts ?? ENGINE_ATTEMPTS;
+  const timeoutMs = options.timeoutMs ?? ENGINE_TIMEOUT_MS;
+  let unanswered: unknown;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    try {
+      if (attempt > 0 || options.lookFirst) {
+        const found = await withTimeout(engine.find(runId), timeoutMs);
+        if (found) return { kind: "handed", engineRunId: found };
+      }
+      return { kind: "handed", engineRunId: await withTimeout(engine.trigger(runId), timeoutMs) };
+    } catch (error) {
+      if (!(error instanceof EngineTimeout)) return { kind: "failed", error };
+      unanswered = error;
+    }
+  }
+  return { kind: "unknown", error: unanswered };
+}
+
+/**
+ * Starts the run on Upstash and records its engine run id; true when it did. A refusal marks the run failed and throws.
+ * No answer in time leaves the run dispatched without an engine run id, for `rescueStranded` (false, nothing thrown):
+ * the run keeps its slot rather than being started twice or failed when it may be running.
+ */
+export async function handToRunner(sql: Sql, env: Bindings, runId: string, options: { engine?: Engine; lookFirst?: boolean } = {}): Promise<boolean> {
+  const outcome = await deliverToEngine(options.engine ?? upstashEngine(env), runId, { lookFirst: options.lookFirst });
+  if (outcome.kind === "handed") {
+    await sql`update runs set engine_run_id = ${outcome.engineRunId} where id = ${runId}`;
+    return true;
+  }
+  if (outcome.kind === "unknown") {
+    console.warn("[runs] no answer from Upstash, left for the stranded sweep", { runId });
+    return false;
+  }
+  const failure = JSON.stringify({ code: "TRIGGER_FAILED", message: "The run could not be handed to the runner." });
+  await sql`update runs set status = 'failed', error = ${failure}::jsonb, finished_at = now() where id = ${runId}`;
+  throw outcome.error;
 }
 
 /** Creates a run and, when it got a slot, hands it to the runner. */
 export async function startRun(sql: Sql, env: Bindings, run: NewRun): Promise<InsertedRun | null> {
   const inserted = await insertRun(sql, run);
-  if (inserted?.dispatched) {
-    await handToRunner(sql, env, inserted.runId);
-    await announceRunStarted(sql, env, inserted.runId);
-  }
+  if (inserted?.dispatched && (await handToRunner(sql, env, inserted.runId))) await announceRunStarted(sql, env, inserted.runId);
   return inserted;
+}
+
+/** How long a dispatched run may go without an engine run id before `rescueStranded` takes it: well past `handToRunner`. */
+export const STRANDED_AFTER_SECONDS = 120;
+
+/**
+ * Runs that took a slot (`dispatched_at`) but never got an engine run id: the request handing them to Upstash died or got
+ * no answer. Each is claimed (its `dispatched_at` moved on, so a sweep at the same time skips it), looked up on Upstash
+ * (it may have arrived late), and started there if it is not. Returns how many reached Upstash.
+ */
+export async function rescueStranded(sql: Sql, env: Bindings, engine: Engine = upstashEngine(env)): Promise<number> {
+  const claimed = (await sql`
+    update runs set dispatched_at = now()
+    where id in (
+      select id from runs
+      where status = 'queued' and mode = 'background' and engine_run_id is null and dispatched_at is not null
+        and dispatched_at < now() - make_interval(secs => ${STRANDED_AFTER_SECONDS})
+      order by created_at asc limit 20 for update skip locked
+    )
+    returning id`) as unknown as { id: string }[];
+  let rescued = 0;
+  for (const { id } of claimed) {
+    try {
+      if (!(await handToRunner(sql, env, id, { engine, lookFirst: true }))) continue;
+      await announceRunStarted(sql, env, id);
+      rescued++;
+    } catch (error) {
+      console.warn("[runs] stranded run could not be handed to the runner", { runId: id, error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  return rescued;
 }
 
 /**
@@ -234,7 +337,7 @@ export async function dispatchQueued(sql: Sql, env: Bindings, workflowId: string
     ]);
     const row = claimed[0] as { id: string } | undefined;
     if (!row) break;
-    await handToRunner(sql, env, row.id);
+    if (!(await handToRunner(sql, env, row.id))) continue;
     await announceRunStarted(sql, env, row.id);
     started++;
   }
