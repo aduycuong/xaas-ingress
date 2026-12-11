@@ -11,6 +11,8 @@
 //   POST /internal/events/run-node           QStash message from the runner: the run reached another node (at most every 5 s per run)
 //   POST /internal/events/emit               node `core.emit_event` of a run: start the `custom` triggers of the name (signed by the runner)
 //   POST /internal/events/system             a platform event of a workspace (`credits.low`): its `custom` triggers (signed by the app)
+//   POST /internal/events/email              the app saved an email of an email inbox: its `email.received` triggers (bearer INGRESS_API_TOKEN)
+//   email()                                  Cloudflare Email Routing of the inbox domain (`*@xaas.im`): see email-inbox.ts
 //   POST /internal/callbacks/deliver         QStash: one attempt to POST an event of a run to a status callback (Upstash signature)
 //   POST /triggers/:id/fire                  "Fire now" from the xaas-workflows app (bearer token)
 //   POST /dispatch-queued                    the app's sweep: start queued runs whose workflow has a free slot (bearer token)
@@ -30,6 +32,7 @@ import { connect, databaseUrl, type Sql } from "./db";
 import { handleCallback } from "./callbacks";
 import { emitConnectionEvent, facebookEvents, facebookSignatureValid, learnTelegramChat, sha256Hex, telegramChatOf, telegramEvent, touchSubscription } from "./connection-events";
 import { emitSignatureValid, handleEmit, handleSystemEvent, SYSTEM_EVENTS, type SystemEvent } from "./emit";
+import { emitInboxEmail, receiveEmail } from "./email-inbox";
 import { handleRunFinished } from "./events";
 import { handleFileApi } from "./file-api";
 import { fileEvents, fireWithFile, handleFileEvent, type FileEvent } from "./file-events";
@@ -400,6 +403,22 @@ app.post("/internal/events/system", async (c) => {
   return c.json(await handleSystemEvent(c.var.sql, c.env, { workspaceId, event: event as SystemEvent, id, payload }));
 });
 
+// The app saved an email that reached an email inbox (milestone 44): start the inbox's `email.received` triggers.
+app.post("/internal/events/email", async (c) => {
+  if (!hasApiToken(c.env, c.req.header("authorization"))) return c.json({ error: "unauthorized" }, 401);
+  const raw = await c.req.text();
+  if (raw.length > 1024 * 1024) return c.json({ error: "payload_too_large" }, 413);
+  const body = parseJsonObject(raw);
+  if (!body.ok) return c.json({ error: body.error }, body.status);
+  const { connectionId, key, receivedAt, data } = body.value;
+  if (typeof connectionId !== "string" || !UUID.test(connectionId)) return c.json({ error: "connectionId_must_be_a_uuid" }, 400);
+  if (typeof key !== "string" || !/^[A-Za-z0-9:-]{1,120}$/.test(key)) return c.json({ error: "invalid_key" }, 400);
+  const at = typeof receivedAt === "string" ? new Date(receivedAt) : new Date();
+  if (Number.isNaN(at.getTime())) return c.json({ error: "invalid_received_at" }, 400);
+  if (!isRecord(data)) return c.json({ error: "data_must_be_a_json_object" }, 400);
+  return c.json(await emitInboxEmail(c.var.sql, c.env, { connectionId, key, receivedAt: at, data }));
+});
+
 app.post("/internal/events/file", async (c) => {
   const checked = await verifiedQstashBody(c);
   if ("error" in checked) return c.json({ error: checked.error }, checked.status);
@@ -585,4 +604,15 @@ app.post("/runs", async (c) => {
   return c.json({ status: inserted.dispatched ? "accepted" : "queued", runId: inserted.runId }, 202);
 });
 
-export default app;
+export default {
+  fetch: app.fetch,
+  // Cloudflare Email Routing: an email to an inbox address (milestone 44). One database handle for it, closed after.
+  async email(message: ForwardableEmailMessage, env: Bindings, ctx: ExecutionContext) {
+    const sql = connect(databaseUrl(env));
+    try {
+      await receiveEmail(sql, env, message);
+    } finally {
+      ctx.waitUntil(sql.end());
+    }
+  },
+} satisfies ExportedHandler<Bindings>;
