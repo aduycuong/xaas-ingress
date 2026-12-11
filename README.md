@@ -107,6 +107,8 @@ Kết quả mong đợi: `202` kèm `runId`. Sau vài giây, dòng tương ứng
 
 Nếu run được tạo nhưng đứng mãi ở `queued`, Upstash không gọi được runner: kiểm tra `RUNNER_URL` và signing keys của runner.
 
+Mỗi lời gọi Upstash khi giao run chờ tối đa 8 giây (client của Upstash không tự có timeout). Không có trả lời thì ingress tra Upstash xem run đã tới chưa rồi mới gọi lại, nên một run không bao giờ được khởi động hai lần. Vẫn không có trả lời thì run giữ slot, chưa có `engine_run_id`, và sweep `POST /dispatch-queued` giao lại sau 2 phút. Mọi request (và `email()`) được giữ bằng `waitUntil`, nên caller ngắt kết nối giữa chừng không làm run bị bỏ dở.
+
 ### Các lần sau
 
 ```bash
@@ -172,7 +174,7 @@ Ingress nghe ở cổng 8788.
 | `POST /internal/events/run-finished` | Runner báo run kết thúc: gửi result callback, chạy run đang chờ slot và bắn trigger `event`. App gửi `{ runId, callbackOnly: true }` khi tự kết thúc run (hủy, sweep run treo) | Chữ ký Upstash |
 | `POST /internal/callbacks/deliver` | Một lần POST kết quả của run tới callback URL; trả 502 để QStash thử lại | Chữ ký Upstash |
 | `POST /triggers/:id/fire` | "Fire now" từ app | Bearer `INGRESS_API_TOKEN` |
-| `POST /dispatch-queued` | Sweep của app: khởi động run đang xếp hàng khi trigger còn slot | Bearer `INGRESS_API_TOKEN` |
+| `POST /dispatch-queued` | Sweep của app: khởi động run đang xếp hàng khi trigger còn slot, và giao lại cho Upstash run đã lấy slot hơn 2 phút mà chưa có `engine_run_id` (tra Upstash trước, không khởi động hai lần) | Bearer `INGRESS_API_TOKEN` |
 | `POST /runs` | Chạy workflow từ app | Bearer `INGRESS_API_TOKEN` |
 | `POST /hooks/telegram/:botId` | Update của bot có connection bật sự kiện (app gọi `setWebhook`) | Header `X-Telegram-Bot-Api-Secret-Token`, so SHA-256 với `connection_subscriptions.secret_hash` |
 | `GET /hooks/facebook` | Facebook xác minh webhook của app | `hub.verify_token` = secret `FACEBOOK_WEBHOOK_VERIFY_TOKEN` |
