@@ -201,6 +201,12 @@ npx wrangler secret put FACEBOOK_WEBHOOK_VERIFY_TOKEN
 
 Sau khi deploy, trỏ webhook Page của app Facebook về đây một lần, từ thư mục `xaas-workflows`: `npx tsx scripts/setup-facebook-webhook.ts --yes`.
 
+### Email inbox (`src/email-inbox.ts`)
+
+Cột mốc 44 của app. Cloudflare Email Routing của domain `xaas.im` chuyển mọi email (catch-all) tới handler `email()` của Worker này. Ingress tìm connection `provider = 'email-inbox'` có `external_id` là phần trước `@`; không có thì từ chối (`setReject`, server gửi báo lại người gửi), quá 25 MB cũng từ chối. Còn lại: chép email vào `tmp/files/<id>` của bucket `xaas-private` (binding `FILES`), rồi POST `{ connectionId, uploadId, size, envelopeFrom, rcptTo }` sang `<APP_URL>/api/internal/email-inbox`, ký như file API. App lưu email vào Files rồi gọi lại `POST /internal/events/email` (bearer `INGRESS_API_TOKEN`) để chạy trigger `email.received` của inbox, qua `emitConnectionEvent` (khóa `<inbox>:<email>` trong `inbound_event_receipts`). App không trả 2xx thì handler ném lỗi: Cloudflare báo lỗi cho server gửi (thử lại hay không tùy server đó; chưa kiểm chứng).
+
+Bật một lần trên Cloudflare, sau khi đã deploy Worker này (rule chỉ chọn được Worker có handler `email()`): **Compute → Email Service → Email Routing**, domain `xaas.im`, tab **Routing Rules**, **Catch-all** → Action **Send to a Worker** → `xaas-ingress`, bật Active. Catch-all chỉ có trên domain gốc, không có trên subdomain. Rule có địa chỉ cụ thể (`hello@xaas.im`, `privacy@xaas.im`) được ưu tiên và vẫn chạy như cũ; địa chỉ không phải inbox bị Worker từ chối, như trước khi bật. Var tùy chọn `EMAIL_INBOX_DOMAIN` (mặc định `xaas.im`), cùng giá trị với app.
+
 ### Kết quả của trigger `api` (`src/results.ts`, `src/callback-target.ts`)
 
 - Câu trả lời 202 có `statusUrl` (`/api/:token/runs/:runId`). `GET` trả `{ runId, no, version, status, env, createdAt, startedAt, finishedAt, output, error, nodes, statusUrl }`; `nodes[]` là các node run đã tới (`{ id, label, type, status, startedAt, finishedAt, error }`, `id` là id của node trong graph của `version`), không có output của node; chỉ run thật của chính trigger đó (run test, run của trigger khác: 404).

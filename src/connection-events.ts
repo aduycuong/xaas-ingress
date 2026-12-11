@@ -16,14 +16,15 @@ export type ConnectionEventType =
   | "facebook.comment"
   | "facebook.message"
   | "facebook.postback"
-  | "facebook.lead";
+  | "facebook.lead"
+  | "email.received";
 
 /** Who sent it: `customer` is anyone else, `self` the account itself (only passed on to connections that ask for it). */
 export type SenderRole = "customer" | "self";
 
 /** One thing that happened on an account, before it is given to the connections that emit it. */
 export type InboundEvent = {
-  provider: "telegram" | "facebook-page";
+  provider: "telegram" | "facebook-page" | "email-inbox";
   /** The account on the service: the bot id, the Page id. */
   account: string;
   type: ConnectionEventType;
@@ -32,7 +33,7 @@ export type InboundEvent = {
   role: SenderRole;
   /** `sender`, `chat`, `message`… : what the event says, in the order a workflow reads it. */
   data: Record<string, unknown>;
-  /** What the service sent for it, untouched. */
+  /** What the service sent for it, untouched; left out of the body when undefined (an email: its file is the original). */
   raw: unknown;
 };
 
@@ -221,7 +222,7 @@ export async function emitConnectionEvent(sql: Sql, env: Bindings, event: Inboun
         received_at: receivedAt.toISOString(),
         connection: { id: connection.id, name: connection.name, provider: event.provider, account: connection.account_label },
         ...event.data,
-        raw: event.raw,
+        ...(event.raw === undefined ? {} : { raw: event.raw }),
       };
       for (const trigger of triggers) {
         const outcome = await fireTrigger(sql, env, trigger, { body, source: "event" });
