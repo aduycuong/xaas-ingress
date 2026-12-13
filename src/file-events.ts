@@ -15,7 +15,7 @@ type FileRow = { id: string; workspace_id: string; folder: string; name: string;
 async function loadFile(sql: Sql, fileId: string): Promise<FileRow | null> {
   const [row] = await sql`
     select f.id, f.workspace_id, f.folder, f.name, f.size::float8 as size, f.mime_type, f.origin, f.content_version, f.run_id, r.no as run_no
-    from files f left join runs r on r.id = f.run_id where f.id = ${fileId}::uuid`;
+    from files f left join runs r on r.id = f.run_id where f.id = ${fileId}::uuid and f.deleted_at is null`;
   return (row as FileRow | undefined) ?? null;
 }
 
