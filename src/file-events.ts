@@ -1,11 +1,11 @@
 // A workspace file was added or given new content (by an upload or by a node): fire the `file.*` triggers whose path
-// pattern matches. A file a run wrote carries that run as its cause, so a workflow cannot start itself again through the
+// pattern matches (its `{{ vars.NAME }}` read in the trigger's environment). A file a run wrote carries that run as its cause, so a workflow cannot start itself again through the
 // files it writes (the same chain check as run events).
 
 import { causeChain, chainBlocks } from "./events";
 import { type TriggerRow, fireTrigger, logTriggerEvent } from "./fire";
-import { matchesPathPattern } from "./path-pattern";
-import type { Bindings, Sql } from "./runs";
+import { matchesPathPattern, pathPatternVariables, resolvePathPattern } from "./path-pattern";
+import { type Bindings, type Sql, readVariables } from "./runs";
 
 export const fileEvents = ["file.created", "file.updated"] as const;
 export type FileEvent = (typeof fileEvents)[number];
@@ -48,11 +48,16 @@ export async function handleFileEvent(sql: Sql, env: Bindings, message: { fileId
   // Deleted before the message arrived: nothing to start.
   if (!file) return { fired: 0, blocked: 0, matched: 0 };
   const path = pathOf(file);
-  const triggers = ((await sql.query(
+  const candidates = (await sql.query(
     `select ${TRIGGER_COLUMNS} from triggers t join workflows w on w.id = t.workflow_id
      where t.workspace_id = $1::uuid and t.type = 'event' and t.enabled and t.event_type = $2`,
     [file.workspace_id, message.event],
-  )) as unknown as (TriggerRow & { path_pattern: string | null })[]).filter((trigger) => matchesPathPattern(trigger.path_pattern, path));
+  )) as unknown as (TriggerRow & { path_pattern: string | null })[];
+  const vars = await variablesByEnv(sql, file.workspace_id, candidates);
+  const triggers = candidates.filter((trigger) => {
+    const pattern = resolvePathPattern(trigger.path_pattern, vars.get(trigger.env || "production") ?? {});
+    return pattern !== null && matchesPathPattern(pattern, path);
+  });
   if (!triggers.length) return { fired: 0, blocked: 0, matched: 0 };
 
   const chain = message.causeRunId ? await causeChain(sql, message.causeRunId) : [];
@@ -75,6 +80,17 @@ export async function handleFileEvent(sql: Sql, env: Bindings, message: { fileId
     if (outcome.kind === "started") fired++;
   }
   return { fired, blocked, matched: triggers.length };
+}
+
+/** The variables the path patterns of these triggers read, per environment of the triggers: one read per environment. */
+async function variablesByEnv(sql: Sql, workspaceId: string, triggers: { env: string | null; path_pattern: string | null }[]): Promise<Map<string, Record<string, unknown>>> {
+  const names = new Map<string, Set<string>>();
+  for (const trigger of triggers) {
+    const env = trigger.env || "production";
+    for (const name of pathPatternVariables(trigger.path_pattern)) names.set(env, (names.get(env) ?? new Set()).add(name));
+  }
+  const entries = await Promise.all([...names].map(async ([env, set]) => [env, await readVariables(sql, workspaceId, env, [...set])] as const));
+  return new Map(entries);
 }
 
 /** "Fire with this file" from the app: one trigger, one file of its workspace, as if the file had just been added. */
