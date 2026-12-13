@@ -25,3 +25,29 @@ export function pathPatternRegex(pattern: string | null | undefined): RegExp {
 export function matchesPathPattern(pattern: string | null | undefined, path: string): boolean {
   return pathPatternRegex(pattern).test(path);
 }
+
+/**
+ * `{{ vars.NAME }}` in a path: the workspace variable's value in the trigger's environment, put in before the glob is read
+ * (so a value may hold `*` or `**` too). Use it only with `replace` / `matchAll`: it is global.
+ */
+export const PATH_VARIABLE = /\{\{\s*vars\.([A-Z][A-Z0-9_]*)\s*\}\}/g;
+
+/** The names of the variables a path pattern reads, sorted. */
+export function pathPatternVariables(pattern: string | null | undefined): string[] {
+  return [...new Set([...(pattern ?? "").matchAll(PATH_VARIABLE)].map((match) => match[1]))].sort();
+}
+
+/**
+ * The pattern with each `{{ vars.NAME }}` replaced by its value (a number or boolean as text), repeated slashes made one.
+ * Null when a variable has no value there (or an empty one): the trigger then matches no file, rather than more files than meant.
+ */
+export function resolvePathPattern(pattern: string | null | undefined, vars: Record<string, unknown>): string | null {
+  let missing = false;
+  const resolved = (pattern ?? "").replace(PATH_VARIABLE, (_, name: string) => {
+    const value = vars[name];
+    if ((typeof value === "string" && value !== "") || typeof value === "number" || typeof value === "boolean") return String(value);
+    missing = true;
+    return "";
+  });
+  return missing ? null : resolved.replace(/\/{2,}/g, "/");
+}
