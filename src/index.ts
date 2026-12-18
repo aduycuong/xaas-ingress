@@ -22,6 +22,7 @@
 //   POST /hooks/telegram/:botId              updates of a bot whose connection emits events (secret_token of setWebhook)
 //   GET  /hooks/facebook                     verification of the Facebook app's Page webhook (verify token)
 //   POST /hooks/facebook                     Page webhook deliveries: comments, Messenger, leads (X-Hub-Signature-256)
+//   GET|POST /hooks/facebook-app/:appId/:token  the same for a Page through the person's own Meta app (token in the URL)
 //   GET|POST /v1/folders|files|uploads/...   file API: workspace files with the key of an authentication, passed to the app (file-api.ts)
 // Database access is plain SQL: the tables are owned and migrated by the xaas-workflows app.
 
@@ -31,7 +32,7 @@ import { CALL_BUDGET_MS, callAnswer, failUnstartedCall, isCallable, isKeyTaken, 
 import { sameSecret } from "./crypto";
 import { connect, databaseUrl, type Sql } from "./db";
 import { handleCallback } from "./callbacks";
-import { emitConnectionEvent, facebookEvents, facebookSignatureValid, learnTelegramChat, sha256Hex, telegramChatOf, telegramEvent, touchSubscription } from "./connection-events";
+import { emitConnectionEvent, facebookAppWebhookToken, facebookEvents, facebookSignatureValid, learnTelegramChat, sha256Hex, telegramChatOf, telegramEvent, touchSubscription } from "./connection-events";
 import { emitSignatureValid, handleEmit, handleSystemEvent, SYSTEM_EVENTS, type SystemEvent } from "./emit";
 import { emitInboxEmail, receiveEmail } from "./email-inbox";
 import { handleRunFinished } from "./events";
@@ -533,6 +534,41 @@ app.post("/hooks/facebook", async (c) => {
   let fired = 0;
   let duplicates = 0;
   // One failing event answers 500 and Facebook sends the whole delivery again: the events already handled are skipped then.
+  for (const event of events) {
+    const result = await emitConnectionEvent(sql, c.env, event);
+    fired += result.fired;
+    if (result.duplicate) duplicates++;
+  }
+  return c.json({ ok: true, events: events.length, duplicates, fired });
+});
+
+// A person's own Meta app (provider `facebook-app`): its webhook URL carries a token derived from the App ID, since
+// Facebook signs with that app's secret, which the ingress does not hold. The token is also the verify token.
+async function ownAppAllowed(env: Bindings, appId: string, token: string): Promise<string | null> {
+  const key = env.TRIGGERS_ENCRYPTION_KEY;
+  if (!/^\d{5,25}$/.test(appId) || !key) return null;
+  return sameSecret(token, await facebookAppWebhookToken(appId, key)) ? appId : null;
+}
+
+app.get("/hooks/facebook-app/:appId/:token", async (c) => {
+  const appId = await ownAppAllowed(c.env, c.req.param("appId"), c.req.param("token"));
+  if (!appId || c.req.query("hub.mode") !== "subscribe" || !sameSecret(c.req.query("hub.verify_token") ?? "", c.req.param("token"))) return c.text("forbidden", 403);
+  return c.text(c.req.query("hub.challenge") ?? "");
+});
+
+app.post("/hooks/facebook-app/:appId/:token", async (c) => {
+  const appId = await ownAppAllowed(c.env, c.req.param("appId"), c.req.param("token"));
+  if (!appId) return c.json({ error: "unauthorized" }, 401);
+  const raw = await c.req.text();
+  if (raw.length > MAX_BODY_BYTES * 4) return c.json({ error: "payload_too_large" }, 413);
+  const body = parseJsonObject(raw);
+  if (!body.ok) return c.json({ ok: true, ignored: body.error });
+
+  const sql = c.var.sql;
+  const events = facebookEvents(body.value, appId, true);
+  for (const account of new Set(events.map((event) => event.account))) await touchSubscription(sql, "facebook-app", account);
+  let fired = 0;
+  let duplicates = 0;
   for (const event of events) {
     const result = await emitConnectionEvent(sql, c.env, event);
     fired += result.fired;
