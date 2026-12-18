@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { facebookEvents, facebookSignatureValid, sha256Hex, telegramChatOf, telegramEvent } from "./connection-events";
+import { facebookAppWebhookToken, facebookEvents, facebookSignatureValid, sha256Hex, telegramChatOf, telegramEvent } from "./connection-events";
 import { signBody } from "./crypto";
 
 test("Telegram: a group message becomes telegram.message from a customer, keyed by bot and update", () => {
@@ -79,6 +79,30 @@ test("Facebook: Messenger messages, echoes (who sent them), postbacks and leads"
   assert.equal(events[3].data.via, "inbox", "an echo without app: typed in the Page inbox");
   assert.deepEqual(events[4].data.postback, { title: "Track", payload: "TRACK", mid: "m4" });
   assert.equal(facebookEvents({ object: "instagram", entry: [] }, "111").length, 0);
+});
+
+test("Facebook own app: events of provider facebook-app, account <appId>:<pageId>, echoes of that app are XAAS's", () => {
+  const delivery = {
+    object: "page",
+    entry: [{
+      id: PAGE,
+      messaging: [
+        { sender: { id: "psid1" }, recipient: { id: PAGE }, timestamp: 1795512610000, message: { mid: "m1", text: "hello" } },
+        { sender: { id: PAGE }, recipient: { id: "psid1" }, timestamp: 1795512611000, message: { mid: "m2", text: "hi!", is_echo: true, app_id: 1234567890 } },
+      ],
+    }],
+  };
+  const [message, echo] = facebookEvents(delivery, "1234567890", true);
+  assert.equal(message.provider, "facebook-app");
+  assert.equal(message.account, `1234567890:${PAGE}`);
+  assert.equal(message.key, `1234567890:${PAGE}:message:m1`, "the same message through another app is another delivery");
+  assert.equal(echo.data.via, "xaas");
+  assert.equal(facebookEvents(delivery, "111")[0].provider, "facebook-page", "XAAS's own app is unchanged");
+});
+
+test("Facebook own app: the webhook token is the app's (same vector as xaas-workflows)", async () => {
+  assert.equal(await facebookAppWebhookToken("1234567890", "k3y"), "ksI612suwIXi2lh1JQwWoJ5F654ha_XtBoFHLdvfFTQ");
+  assert.equal(await facebookAppWebhookToken("1234567890", " k3y\n"), "ksI612suwIXi2lh1JQwWoJ5F654ha_XtBoFHLdvfFTQ", "the key is trimmed, as the app reads it");
 });
 
 test("Facebook signature and the hash of a Telegram secret", async () => {

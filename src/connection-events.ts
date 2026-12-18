@@ -24,8 +24,8 @@ export type SenderRole = "customer" | "self";
 
 /** One thing that happened on an account, before it is given to the connections that emit it. */
 export type InboundEvent = {
-  provider: "telegram" | "facebook-page" | "email-inbox";
-  /** The account on the service: the bot id, the Page id. */
+  provider: "telegram" | "facebook-page" | "facebook-app" | "email-inbox";
+  /** The account on the service: the bot id, the Page id; `<appId>:<pageId>` for a Page through the person's own app. */
   account: string;
   type: ConnectionEventType;
   /** Unique per provider: `<account>:<id of the event on the service>`. */
@@ -96,14 +96,20 @@ export function telegramEvent(botId: string, update: Obj): InboundEvent | null {
 
 // ---------- Facebook ----------
 
-/** The events of one webhook delivery of the Page object (several entries, several changes or messages each). Pure. */
-export function facebookEvents(body: unknown, appId: string | undefined): InboundEvent[] {
+/**
+ * The events of one webhook delivery of the Page object (several entries, several changes or messages each). Pure.
+ * `ownApp`: the delivery came from a person's own Meta app (`/hooks/facebook-app/:appId`): the events are of provider
+ * `facebook-app` and account `<appId>:<pageId>`, so they reach only the connections made through that app (and the same
+ * event delivered by two apps is handled once per app).
+ */
+export function facebookEvents(body: unknown, appId: string | undefined, ownApp = false): InboundEvent[] {
   if (!isObj(body) || body.object !== "page" || !Array.isArray(body.entry)) return [];
   const events: InboundEvent[] = [];
   for (const entry of body.entry) {
     if (!isObj(entry)) continue;
     const page = String(entry.id);
-    const base = { provider: "facebook-page" as const, account: page };
+    const account = ownApp ? `${appId}:${page}` : page;
+    const base = ownApp ? { provider: "facebook-app" as const, account } : { provider: "facebook-page" as const, account };
     for (const change of Array.isArray(entry.changes) ? entry.changes : []) {
       if (!isObj(change) || !isObj(change.value)) continue;
       const value = change.value;
@@ -115,7 +121,7 @@ export function facebookEvents(body: unknown, appId: string | undefined): Inboun
         events.push({
           ...base,
           type: "facebook.comment",
-          key: `${page}:comment:${value.comment_id}`,
+          key: `${account}:comment:${value.comment_id}`,
           role,
           data: {
             sender: { id: str(from.id), name: from.name ?? null, role },
@@ -128,7 +134,7 @@ export function facebookEvents(body: unknown, appId: string | undefined): Inboun
         events.push({
           ...base,
           type: "facebook.lead",
-          key: `${page}:lead:${value.leadgen_id}`,
+          key: `${account}:lead:${value.leadgen_id}`,
           role: "customer",
           data: { sender: null, lead: { id: String(value.leadgen_id), form_id: str(value.form_id), ad_id: str(value.ad_id), adgroup_id: str(value.adgroup_id), page_id: str(value.page_id ?? page), created_at: isoFromSeconds(value.created_time) } },
           raw: change,
@@ -147,7 +153,7 @@ export function facebookEvents(body: unknown, appId: string | undefined): Inboun
         events.push({
           ...base,
           type: "facebook.message",
-          key: `${page}:message:${message.mid}`,
+          key: `${account}:message:${message.mid}`,
           role,
           data: {
             sender: { id: str(item.sender?.id), name: null, role },
@@ -162,7 +168,7 @@ export function facebookEvents(body: unknown, appId: string | undefined): Inboun
         events.push({
           ...base,
           type: "facebook.postback",
-          key: `${page}:postback:${postback.mid ?? `${item.sender?.id}:${item.timestamp}`}`,
+          key: `${account}:postback:${postback.mid ?? `${item.sender?.id}:${item.timestamp}`}`,
           role: "customer",
           data: { sender: { id: str(item.sender?.id), name: null, role: "customer" }, recipient: { id: str(item.recipient?.id) }, postback: { title: postback.title ?? null, payload: postback.payload ?? null, mid: postback.mid ?? null } },
           raw: item,
@@ -177,6 +183,17 @@ export function facebookEvents(body: unknown, appId: string | undefined): Inboun
 export async function facebookSignatureValid(rawBody: string, header: string | undefined, appSecret: string): Promise<boolean> {
   if (!header) return false;
   return sameSecret(header.trim().toLowerCase(), await signBody(appSecret, rawBody));
+}
+
+/**
+ * The secret part of the webhook URL XAAS sets on a person's Meta app, and its verify token: HMAC-SHA256 of
+ * `facebook-app-webhook:<appId>` under `TRIGGERS_ENCRYPTION_KEY` (as written), base64url. Same as the app's
+ * `lib/connections/providers/facebook-app/webhook-url.ts`.
+ */
+export async function facebookAppWebhookToken(appId: string, key: string): Promise<string> {
+  const cryptoKey = await crypto.subtle.importKey("raw", new TextEncoder().encode(key.trim()), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const bytes = new Uint8Array(await crypto.subtle.sign("HMAC", cryptoKey, new TextEncoder().encode(`facebook-app-webhook:${appId}`)));
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
 /** SHA-256 (hex) of a text: what the app keeps of a Telegram `secret_token`. */
