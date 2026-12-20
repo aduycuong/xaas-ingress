@@ -6,8 +6,13 @@ import { validCallbackSignature } from "./callback-url";
 import type { Sql } from "./db";
 import type { Bindings } from "./runs";
 
-/** Largest callback body kept; a bigger one is refused with 413. */
+/** Largest callback body kept, in UTF-8 bytes; a bigger one is refused with 413. */
 export const MAX_CALLBACK_BYTES = 256 * 1024;
+
+/** Bytes of a body in UTF-8: what the limit counts (Vietnamese or Korean text takes more bytes than characters). */
+export function bodyBytes(body: string): number {
+  return new TextEncoder().encode(body).length;
+}
 /** Headers never kept with a callback. */
 const DROPPED_HEADERS = new Set(["authorization", "cookie", "proxy-authorization", "cf-connecting-ip", "x-real-ip", "x-forwarded-for", "true-client-ip"]);
 
@@ -47,7 +52,7 @@ export async function handleCallback(sql: Sql, env: Bindings, request: CallbackR
     return { status: 401, body: { error: "invalid_signature" } };
   }
   if (request.exp * 1000 < Date.now()) return { status: 410, body: { error: "expired" } };
-  if (request.body.length > MAX_CALLBACK_BYTES) return { status: 413, body: { error: "payload_too_large" } };
+  if (bodyBytes(request.body) > MAX_CALLBACK_BYTES) return { status: 413, body: { error: "payload_too_large" } };
 
   const received = { body: parsedBody(request.body, request.contentType), headers: keptHeaders(request.headers) };
   // Recorded once, and only for the attempt the run is on: not ended, the latest of a running node run. Not only after the
