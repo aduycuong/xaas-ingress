@@ -10,6 +10,27 @@ import { type Bindings, type Sql, readVariables } from "./runs";
 export const fileEvents = ["file.created", "file.updated"] as const;
 export type FileEvent = (typeof fileEvents)[number];
 
+/** Most files of one message (`fileIds`): each may start runs, in one request. The senders use the same (app and broker). */
+export const MAX_EVENT_FILES = 25;
+/** What a change touched: the content, or the properties, title and file type. */
+export const changedParts = ["content", "properties"] as const;
+export type ChangedPart = (typeof changedParts)[number];
+export type FileMessage = { fileIds: string[]; event: FileEvent; causeRunId: string | null; changed: ChangedPart[]; /** One per change. Left out: the content version tells changes apart. */ changeId: string | null };
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** The message of a file event (`fileId`, or `fileIds` for one change of several files), or what is wrong. */
+export function readFileMessage(body: Record<string, unknown>): FileMessage | string {
+  const { fileId, fileIds, event, causeRunId, changeId, changed } = body;
+  const ids = fileIds === undefined ? [fileId] : fileIds;
+  if (!Array.isArray(ids) || !ids.length || ids.length > MAX_EVENT_FILES || ids.some((id) => typeof id !== "string" || !UUID.test(id))) return fileIds === undefined ? "fileId_must_be_a_uuid" : "fileIds_must_be_uuids";
+  if (typeof event !== "string" || !(fileEvents as readonly string[]).includes(event)) return "unknown_event";
+  if (causeRunId != null && (typeof causeRunId !== "string" || !UUID.test(causeRunId))) return "causeRunId_must_be_a_uuid";
+  if (changeId != null && (typeof changeId !== "string" || !UUID.test(changeId))) return "changeId_must_be_a_uuid";
+  if (changed !== undefined && (!Array.isArray(changed) || !changed.length || changed.some((part) => !(changedParts as readonly unknown[]).includes(part)))) return "unknown_change";
+  return { fileIds: ids as string[], event: event as FileEvent, causeRunId: (causeRunId as string | null) ?? null, changed: (changed as ChangedPart[] | undefined) ?? ["content"], changeId: (changeId as string | null) ?? null };
+}
+
 type FileRow = { id: string; workspace_id: string; folder: string; name: string; size: number; mime_type: string; origin: string; content_version: number; run_id: string | null; run_no: number | null };
 
 async function loadFile(sql: Sql, fileId: string): Promise<FileRow | null> {
@@ -22,9 +43,11 @@ async function loadFile(sql: Sql, fileId: string): Promise<FileRow | null> {
 const pathOf = (file: Pick<FileRow, "folder" | "name">) => (file.folder ? `${file.folder}/${file.name}` : file.name);
 
 /** What a run started by a file receives as `{{ trigger.body… }}`. */
-function payloadOf(event: FileEvent, file: FileRow) {
+export function payloadOf(event: FileEvent, file: FileRow, change: { changed: ChangedPart[]; changeId: string | null } = { changed: ["content"], changeId: null }) {
   return {
     event,
+    changed: change.changed,
+    ...(change.changeId ? { change_id: change.changeId } : {}),
     file: {
       id: file.id,
       path: pathOf(file),
@@ -43,8 +66,21 @@ const TRIGGER_COLUMNS = `t.id, t.type, t.enabled, t.workspace_id, t.workflow_id,
   t.env, t.path_pattern, w.status as workflow_status, w.current_version_id,
   t.when_full, w.max_active_runs, w.queue_cap`;
 
-export async function handleFileEvent(sql: Sql, env: Bindings, message: { fileId: string; event: FileEvent; causeRunId: string | null }): Promise<{ fired: number; blocked: number; matched: number }> {
-  const file = await loadFile(sql, message.fileId);
+type Handled = { fired: number; blocked: number; matched: number };
+
+export async function handleFileEvent(sql: Sql, env: Bindings, message: FileMessage): Promise<Handled> {
+  const total: Handled = { fired: 0, blocked: 0, matched: 0 };
+  for (const fileId of message.fileIds) {
+    const one = await handleFile(sql, env, message, fileId);
+    total.fired += one.fired;
+    total.blocked += one.blocked;
+    total.matched += one.matched;
+  }
+  return total;
+}
+
+async function handleFile(sql: Sql, env: Bindings, message: FileMessage, fileId: string): Promise<Handled> {
+  const file = await loadFile(sql, fileId);
   // Deleted before the message arrived: nothing to start.
   if (!file) return { fired: 0, blocked: 0, matched: 0 };
   const path = pathOf(file);
@@ -62,7 +98,7 @@ export async function handleFileEvent(sql: Sql, env: Bindings, message: { fileId
 
   const chain = message.causeRunId ? await causeChain(sql, message.causeRunId) : [];
 
-  const payload = payloadOf(message.event, file);
+  const payload = payloadOf(message.event, file, message);
   let fired = 0;
   let blocked = 0;
   for (const trigger of triggers) {
@@ -71,8 +107,13 @@ export async function handleFileEvent(sql: Sql, env: Bindings, message: { fileId
       blocked++;
       continue;
     }
-    // One run per trigger for one content of the file, whatever QStash delivers twice.
-    const [already] = await sql`
+    // One run per trigger for one change of the file, whatever QStash delivers twice: by its change id, else by the
+    // content version (new properties keep the version, so they always come with a change id).
+    const [already] = message.changeId
+      ? await sql`
+      select 1 as done from runs where trigger_id = ${trigger.id}::uuid and cause_file_id = ${file.id}::uuid
+        and (trigger_data #>> '{body,change_id}') = ${message.changeId} limit 1`
+      : await sql`
       select 1 as done from runs where trigger_id = ${trigger.id}::uuid and cause_file_id = ${file.id}::uuid
         and (trigger_data #>> '{body,event}') = ${message.event} and (trigger_data #>> '{body,file,version}') = ${String(payload.file.version)} limit 1`;
     if (already) continue;
