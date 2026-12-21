@@ -37,7 +37,7 @@ import { emitSignatureValid, handleEmit, handleSystemEvent, SYSTEM_EVENTS, type 
 import { emitInboxEmail, receiveEmail } from "./email-inbox";
 import { handleRunFinished } from "./events";
 import { handleFileApi } from "./file-api";
-import { fileEvents, fireWithFile, handleFileEvent, type FileEvent } from "./file-events";
+import { fireWithFile, handleFileEvent, readFileMessage } from "./file-events";
 import { authenticate, calledOn, fireTrigger, insertCallRun, isApiTrigger, loadTriggerById, loadTriggerByToken, logTriggerEvent, prepareFire, refuse, type Call, type FireOutcome, type TriggerRow } from "./fire";
 import { cancelScheduledRun, fireScheduledRun, parseRunAt, readScheduledRun, scheduleCall } from "./scheduled";
 import { announceRunStarted, deliverRunEvent, scheduleDeliveries } from "./deliveries";
@@ -431,11 +431,9 @@ app.post("/internal/events/file", async (c) => {
   if ("error" in checked) return c.json({ error: checked.error }, checked.status);
   const body = parseJsonObject(checked.body);
   if (!body.ok) return c.json({ error: body.error }, body.status);
-  const { fileId, event, causeRunId } = body.value;
-  if (typeof fileId !== "string" || !UUID.test(fileId)) return c.json({ error: "fileId_must_be_a_uuid" }, 400);
-  if (typeof event !== "string" || !(fileEvents as readonly string[]).includes(event)) return c.json({ error: "unknown_event" }, 400);
-  if (causeRunId != null && (typeof causeRunId !== "string" || !UUID.test(causeRunId))) return c.json({ error: "causeRunId_must_be_a_uuid" }, 400);
-  return c.json(await handleFileEvent(c.var.sql, c.env, { fileId, event: event as FileEvent, causeRunId: (causeRunId as string | null) ?? null }));
+  const message = readFileMessage(body.value);
+  if (typeof message === "string") return c.json({ error: message }, 400);
+  return c.json(await handleFileEvent(c.var.sql, c.env, message));
 });
 
 app.post("/triggers/:id/fire-file", async (c) => {
