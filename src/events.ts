@@ -6,8 +6,11 @@ import { type TriggerRow, fireTrigger, logTriggerEvent } from "./fire";
 import { dispatchQueued, type Bindings, type Sql } from "./runs";
 import { scheduleDeliveries } from "./deliveries";
 
-/** Longest chain of runs caused by one another before the next link is refused. */
-export const MAX_EVENT_DEPTH = 5;
+/**
+ * Longest chain of runs caused by one another before the next link is refused. Only a backstop: a workflow that repeats in
+ * the chain is refused at once, so this must stay well above the length of a real pipeline of workflows.
+ */
+export const MAX_EVENT_DEPTH = 100;
 
 /** Workflow ids of the run and of every run that caused it, nearest first, with how deep the chain is. Pure part of the loop check. */
 export function chainBlocks(chain: { workflow_id: string }[], targetWorkflowId: string): "loop_detected" | null {
@@ -21,7 +24,7 @@ export async function causeChain(sql: Sql, runId: string): Promise<{ workflow_id
     with recursive chain as (
       select id, workflow_id, cause_run_id, 1 as depth from runs where id = ${runId}::uuid
       union all
-      select r.id, r.workflow_id, r.cause_run_id, c.depth + 1 from runs r join chain c on r.id = c.cause_run_id where c.depth < 10
+      select r.id, r.workflow_id, r.cause_run_id, c.depth + 1 from runs r join chain c on r.id = c.cause_run_id where c.depth < ${MAX_EVENT_DEPTH}::int
     ) select workflow_id from chain order by depth`) as unknown as { workflow_id: string }[];
 }
 
