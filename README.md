@@ -171,10 +171,12 @@ Ingress nghe ở cổng 8788.
 | `GET` / `DELETE /api/:token/scheduled-runs/:id` | Đọc / huỷ scheduled run của trigger `api` đó | Như `GET /api/:token/runs/:runId` (`hmac` ký `<timestamp>.<METHOD>.<path>.`) |
 | `POST /internal/triggers/:id/fire` | Schedule QStash của trigger `cron` | Chữ ký Upstash |
 | `POST /internal/scheduled-runs/:id/fire` | Message QStash của một scheduled run, tới giờ (app hoặc ingress publish với `notBefore`) | Chữ ký Upstash |
-| `POST /internal/events/run-finished` | Runner báo run kết thúc: gửi result callback, chạy run đang chờ slot và bắn trigger `event`. App gửi `{ runId, callbackOnly: true }` khi tự kết thúc run (hủy, sweep run treo) | Chữ ký Upstash |
+| `POST /internal/events/run-finished` | Runner báo run kết thúc: gửi result callback, chạy run đang chờ slot và bắn trigger `event`. App gửi `{ runId, callbackOnly: true }` khi tự kết thúc run (hủy, sweep run treo). Mọi trường hợp: đánh thức run đang chờ run này (node `core.run_workflow`) và nhờ app hủy các run mà nó đang chờ | Chữ ký Upstash |
+| `POST /internal/runs/call-workflow` | Node `core.run_workflow` của runner: tạo run của workflow khác, mỗi attempt một run (`runs.cause_node_run_id`, `cause_attempt`); trả `started` hoặc `refused` kèm mã | HMAC `CALLBACK_SIGNING_KEY`, như `/internal/events/emit` |
+| `POST /internal/runs/cancel-called` | Runner báo attempt đã hết Max wait: nhờ app hủy run nó chờ (`<APP_URL>/api/internal/cancel-called-runs`, ký như file API với purpose `cancel-called-runs`) | HMAC `CALLBACK_SIGNING_KEY` |
 | `POST /internal/callbacks/deliver` | Một lần POST kết quả của run tới callback URL; trả 502 để QStash thử lại | Chữ ký Upstash |
 | `POST /triggers/:id/fire` | "Fire now" từ app | Bearer `INGRESS_API_TOKEN` |
-| `POST /dispatch-queued` | Sweep của app: khởi động run đang xếp hàng khi trigger còn slot, và giao lại cho Upstash run đã lấy slot hơn 2 phút mà chưa có `engine_run_id` (tra Upstash trước, không khởi động hai lần) | Bearer `INGRESS_API_TOKEN` |
+| `POST /dispatch-queued` | Sweep của app: khởi động run đang xếp hàng khi trigger còn slot, và giao lại cho Upstash run đã lấy slot hơn 2 phút mà chưa có `engine_run_id` (tra Upstash trước, không khởi động hai lần); hủy run con mà node `core.run_workflow` không còn chờ | Bearer `INGRESS_API_TOKEN` |
 | `POST /runs` | Chạy workflow từ app | Bearer `INGRESS_API_TOKEN` |
 | `POST /hooks/telegram/:botId` | Update của bot có connection bật sự kiện (app gọi `setWebhook`) | Header `X-Telegram-Bot-Api-Secret-Token`, so SHA-256 với `connection_subscriptions.secret_hash` |
 | `GET /hooks/facebook` | Facebook xác minh webhook của app | `hub.verify_token` = secret `FACEBOOK_WEBHOOK_VERIFY_TOKEN` |

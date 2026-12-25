@@ -10,6 +10,8 @@
 //   POST /internal/events/run-finished       QStash message from the runner (or the app) when a run ends (Upstash signature)
 //   POST /internal/events/run-node           QStash message from the runner: the run reached another node (at most every 5 s per run)
 //   POST /internal/events/emit               node `core.emit_event` of a run: start the `custom` triggers of the name (signed by the runner)
+//   POST /internal/runs/call-workflow        node `core.run_workflow` of a run: start the run it waits for (signed by the runner)
+//   POST /internal/runs/cancel-called        an attempt of that node gave up: cancel its run (signed by the runner)
 //   POST /internal/events/system             a platform event of a workspace (`credits.low`): its `custom` triggers (signed by the app)
 //   POST /internal/events/email              the app saved an email of an email inbox: its `email.received` triggers (bearer INGRESS_API_TOKEN)
 //   email()                                  Cloudflare Email Routing of the inbox domain (`*@xaas.im`): see email-inbox.ts
@@ -31,6 +33,7 @@ import { Hono, type Context } from "hono";
 import { CALL_BUDGET_MS, callAnswer, failUnstartedCall, isCallable, isKeyTaken, parseIdempotencyKey, runCall, runOfKey } from "./call";
 import { sameSecret } from "./crypto";
 import { connect, databaseUrl, type Sql } from "./db";
+import { cancelCalledRuns, cancelOrphans, handleCallWorkflow } from "./called-runs";
 import { handleCallback } from "./callbacks";
 import { emitConnectionEvent, facebookAppWebhookToken, facebookEvents, facebookSignatureValid, learnTelegramChat, sha256Hex, telegramChatOf, telegramEvent, touchSubscription } from "./connection-events";
 import { emitSignatureValid, handleEmit, handleSystemEvent, SYSTEM_EVENTS, type SystemEvent } from "./emit";
@@ -387,6 +390,45 @@ app.post("/internal/events/emit", async (c) => {
   return answer ? c.json(answer) : c.json({ error: "not_found" }, 404);
 });
 
+/** The JSON body of a call the runner signed with CALLBACK_SIGNING_KEY (`emitSignatureValid`), or the answer that refuses it. */
+async function runnerMessage(c: Context<{ Bindings: Bindings; Variables: { sql: Sql } }>): Promise<{ message: Record<string, unknown> } | { refusal: Response }> {
+  if (!c.env.CALLBACK_SIGNING_KEY) return { refusal: c.json({ error: "signing_key_not_configured" }, 503) };
+  const raw = await c.req.text();
+  if (raw.length > MAX_BODY_BYTES + 16 * 1024) return { refusal: c.json({ error: "payload_too_large" }, 413) };
+  if (!(await emitSignatureValid(c.env.CALLBACK_SIGNING_KEY, c.req.header("x-xaas-timestamp"), c.req.header("x-xaas-signature"), raw))) return { refusal: c.json({ error: "invalid_signature" }, 401) };
+  try {
+    const message: unknown = JSON.parse(raw);
+    return isRecord(message) ? { message } : { refusal: c.json({ error: "body_must_be_a_json_object" }, 400) };
+  } catch {
+    return { refusal: c.json({ error: "invalid_json" }, 400) };
+  }
+}
+
+const isUuid = (value: unknown): value is string => typeof value === "string" && UUID.test(value);
+const isAttempt = (value: unknown): value is number => typeof value === "number" && Number.isInteger(value) && value >= 1;
+
+// A run's node `core.run_workflow` (milestone 69) asks for the run of another workflow it then waits for.
+app.post("/internal/runs/call-workflow", async (c) => {
+  const read = await runnerMessage(c);
+  if ("refusal" in read) return read.refusal;
+  const { runId, nodeRunId, attempt, workflowId, input } = read.message;
+  if (!isUuid(runId) || !isUuid(nodeRunId) || !isUuid(workflowId)) return c.json({ error: "ids_must_be_uuids" }, 400);
+  if (!isAttempt(attempt)) return c.json({ error: "attempt_must_be_a_positive_integer" }, 400);
+  if (!isRecord(input)) return c.json({ error: "input_must_be_a_json_object" }, 400);
+  const answer = await handleCallWorkflow(c.var.sql, c.env, { runId, nodeRunId, attempt, workflowId, input });
+  return answer ? c.json(answer) : c.json({ error: "not_waiting" }, 409);
+});
+
+// An attempt of that node stopped waiting (its max wait is over) while its run goes on.
+app.post("/internal/runs/cancel-called", async (c) => {
+  const read = await runnerMessage(c);
+  if ("refusal" in read) return read.refusal;
+  const { nodeRunId, attempt } = read.message;
+  if (!isUuid(nodeRunId) || !isAttempt(attempt)) return c.json({ error: "invalid_target" }, 400);
+  await cancelCalledRuns(c.env, { nodeRunId, attempt });
+  return c.json({ ok: true });
+});
+
 // A platform event about a workspace (milestone 32.11: `credits.low`, `credits.exhausted`), signed by the app with
 // CALLBACK_SIGNING_KEY: start the workspace's `custom` triggers of that name.
 app.post("/internal/events/system", async (c) => {
@@ -584,7 +626,9 @@ app.post("/dispatch-queued", async (c) => {
   for (const { workflow_id } of waiting) started += await dispatchQueued(sql, c.env, workflow_id);
   // Runs that took a slot but never reached Upstash (the request handing them over died or got no answer).
   const rescued = await rescueStranded(sql, c.env);
-  return c.json({ workflows: waiting.length, started, rescued });
+  // Runs a node `core.run_workflow` started and no longer waits for (milestone 69).
+  const orphans = await cancelOrphans(sql, c.env);
+  return c.json({ workflows: waiting.length, started, rescued, orphans });
 });
 
 app.post("/runs", async (c) => {

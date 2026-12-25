@@ -2,6 +2,7 @@
 // `queue_cap`, and the trigger's `when_full`) is applied here, under a per-workflow advisory lock, so two calls at the
 // same moment cannot both take the last slot. Runs of every trigger and of the Run button share the slots; editor tests do not.
 
+import { reportToCaller } from "./called-runs";
 import { announceRunStarted } from "./deliveries";
 import { Client } from "@upstash/workflow";
 import type { Sql } from "./db";
@@ -73,13 +74,15 @@ export type NewRun = {
   workflowId: string;
   workflowVersionId: string;
   triggerId: string | null;
-  triggerType: "cron" | "webhook" | "api" | "event" | "manual" | "retry";
+  triggerType: "cron" | "webhook" | "api" | "event" | "manual" | "retry" | "workflow";
   input: Record<string, unknown>;
   /** The raw call that started the run (`{{ trigger… }}`); none for a run started from the app. */
   triggerData?: Record<string, unknown> | null;
   triggeredBy?: string | null;
   retryOf?: string | null;
   causeRunId?: string | null;
+  /** The attempt of a node `core.run_workflow` of `causeRunId` that waits for this run: no run is made once it stopped waiting. */
+  calledBy?: { nodeRunId: string; attempt: number } | null;
   /** The workspace file that fired it (`file.*` trigger). */
   causeFileId?: string | null;
   /** An environment of the workspace (`environmentExists`); `production` when left out. */
@@ -165,13 +168,16 @@ export async function insertRun(sql: Sql, run: NewRun): Promise<InsertedRun | nu
       ), full_ as (
         select (${limit ? 1 : 0}::int = 1 and ${max}::int is not null and (select c from active) >= ${max}::int) as f
       ), ok as (
-        select 1 where not (select f from full_) or (${whenFull} = 'queue' and (select c from waiting) < ${queueCap}::int)
+        select 1 where (not (select f from full_) or (${whenFull} = 'queue' and (select c from waiting) < ${queueCap}::int))
+          and (${run.calledBy?.nodeRunId ?? null}::uuid is null or exists (
+            select 1 from node_runs nr join runs p on p.id = nr.run_id
+            where nr.id = ${run.calledBy?.nodeRunId ?? null}::uuid and nr.status = 'running' and nr.attempt_count = ${run.calledBy?.attempt ?? null}::int and p.status = 'running'))
       ), counter as (
         update workspaces set run_counter = run_counter + 1 where id = ${run.workspaceId} and exists (select 1 from ok) returning run_counter
       )
-      insert into runs (id, no, workspace_id, workflow_id, workflow_version_id, trigger_id, trigger_type, authentication_id, input, trigger_data, triggered_by, retry_of, cause_run_id, cause_file_id, scheduled_run_id, mode, idempotency_key, env, test, dispatched_at)
+      insert into runs (id, no, workspace_id, workflow_id, workflow_version_id, trigger_id, trigger_type, authentication_id, input, trigger_data, triggered_by, retry_of, cause_run_id, cause_node_run_id, cause_attempt, cause_file_id, scheduled_run_id, mode, idempotency_key, env, test, dispatched_at)
       select ${runId}, counter.run_counter, ${run.workspaceId}, ${run.workflowId}, ${run.workflowVersionId}, ${run.triggerId}::uuid,
-        ${run.triggerType}, ${run.authenticationId ?? null}::uuid, ${JSON.stringify(run.input)}::jsonb, ${run.triggerData ? JSON.stringify(run.triggerData) : null}::jsonb, ${run.triggeredBy ?? null}::uuid, ${run.retryOf ?? null}::uuid, ${run.causeRunId ?? null}::uuid, ${run.causeFileId ?? null}::uuid, ${run.scheduledRunId ?? null}::uuid,
+        ${run.triggerType}, ${run.authenticationId ?? null}::uuid, ${JSON.stringify(run.input)}::jsonb, ${run.triggerData ? JSON.stringify(run.triggerData) : null}::jsonb, ${run.triggeredBy ?? null}::uuid, ${run.retryOf ?? null}::uuid, ${run.causeRunId ?? null}::uuid, ${run.calledBy?.nodeRunId ?? null}::uuid, ${run.calledBy?.attempt ?? null}::int, ${run.causeFileId ?? null}::uuid, ${run.scheduledRunId ?? null}::uuid,
         ${run.mode ?? "background"}, ${run.idempotencyKey ?? null}, ${run.env ?? "production"}, ${run.test ? JSON.stringify(run.test) : null}::jsonb, case when not (select f from full_) then now() end
       from counter
       returning id, no, dispatched_at`,
@@ -259,6 +265,7 @@ export async function deliverToEngine(engine: Engine, runId: string, options: { 
 
 /**
  * Starts the run on Upstash and records its engine run id; true when it did. A refusal marks the run failed and throws.
+ * The run waiting for it, if one is (`called-runs.ts`), hears of the refusal: no runner will announce this end.
  * No answer in time leaves the run dispatched without an engine run id, for `rescueStranded` (false, nothing thrown):
  * the run keeps its slot rather than being started twice or failed when it may be running.
  */
@@ -274,6 +281,7 @@ export async function handToRunner(sql: Sql, env: Bindings, runId: string, optio
   }
   const failure = JSON.stringify({ code: "TRIGGER_FAILED", message: "The run could not be handed to the runner." });
   await sql`update runs set status = 'failed', error = ${failure}::jsonb, finished_at = now() where id = ${runId}`;
+  await reportToCaller(sql, env, runId).catch((error) => console.warn("[runs] the caller of a refused run was not told", error instanceof Error ? error.message : error));
   throw outcome.error;
 }
 

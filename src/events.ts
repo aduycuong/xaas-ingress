@@ -2,6 +2,7 @@
 // listening to this kind of ending. A workflow cannot start itself through events: a trigger whose
 // workflow already appears in the chain of runs that led here is not fired.
 
+import { cancelRunsCalledBy, reportToCaller } from "./called-runs";
 import { type TriggerRow, fireTrigger, logTriggerEvent } from "./fire";
 import { dispatchQueued, type Bindings, type Sql } from "./runs";
 import { scheduleDeliveries } from "./deliveries";
@@ -30,7 +31,7 @@ export async function causeChain(sql: Sql, runId: string): Promise<{ workflow_id
 
 /**
  * `callbackOnly`: the app ended the run itself (cancelled it, or the stuck sweep failed it) and already gave its slot
- * away; only the `run.finished` events of its status callbacks are left to send.
+ * away; left are the `run.finished` events of its status callbacks and the runs it calls or is called by.
  */
 export async function handleRunFinished(
   sql: Sql,
@@ -41,17 +42,26 @@ export async function handleRunFinished(
   // The status callbacks waiting for the result first: they do not depend on anything below. A failure to hand them over
   // throws, so QStash retries this message (what was handed over is not sent twice).
   const callback = (await scheduleDeliveries(sql, env, { runId, event: "run.finished", origin: env.PUBLIC_URL || options.ingressOrigin })) > 0;
-  if (options.callbackOnly) return { queuedStarted: 0, fired: 0, blocked: 0, callback };
+  // Between runs that call each other (milestone 69), however this one ended, tests included: the run waiting for it is
+  // woken, the runs it waited for are cancelled. A failure does not hold up the rest; it is thrown at the end, so QStash
+  // sends the message again (nothing below happens twice).
+  const calls = await Promise.allSettled([reportToCaller(sql, env, runId), cancelRunsCalledBy(sql, env, runId)]);
+  const result = options.callbackOnly ? { queuedStarted: 0, fired: 0, blocked: 0 } : await startFollowers(sql, env, runId);
+  const failed = calls.find((call) => call.status === "rejected");
+  if (failed) throw failed.reason;
+  return { ...result, callback };
+}
 
+/** What the end of a run starts: the next runs waiting for its slot, and the `event` triggers listening to it. */
+async function startFollowers(sql: Sql, env: Bindings, runId: string): Promise<{ queuedStarted: number; fired: number; blocked: number }> {
   const [run] = await sql`
     select r.id, r.no, r.status, r.error, r.test, r.workspace_id, r.workflow_id, r.trigger_id, w.slug as workflow_slug, w.name as workflow_name
     from runs r join workflows w on w.id = r.workflow_id where r.id = ${runId}::uuid`;
   // A run started from the editor takes no slot and fires no event trigger.
-  if (!run || run.test) return { queuedStarted: 0, fired: 0, blocked: 0, callback };
-  const done = (counts: { queuedStarted: number; fired: number; blocked: number }) => ({ ...counts, callback });
+  if (!run || run.test) return { queuedStarted: 0, fired: 0, blocked: 0 };
 
   const queuedStarted = await dispatchQueued(sql, env, run.workflow_id);
-  if (run.status !== "succeeded" && run.status !== "failed") return done({ queuedStarted, fired: 0, blocked: 0 });
+  if (run.status !== "succeeded" && run.status !== "failed") return { queuedStarted, fired: 0, blocked: 0 };
 
   const triggers = (await sql`
     select t.id, t.type, t.enabled, t.workspace_id, t.workflow_id, t.filter, t.input_mapping,
@@ -60,7 +70,7 @@ export async function handleRunFinished(
     from triggers t join workflows w on w.id = t.workflow_id
     where t.workspace_id = ${run.workspace_id}::uuid and t.type = 'event' and t.enabled
       and t.event_type = ${`run.${run.status}`} and (t.event_workflow_id is null or t.event_workflow_id = ${run.workflow_id}::uuid)`) as unknown as TriggerRow[];
-  if (triggers.length === 0) return done({ queuedStarted, fired: 0, blocked: 0 });
+  if (triggers.length === 0) return { queuedStarted, fired: 0, blocked: 0 };
 
   const chain = await causeChain(sql, runId);
 
@@ -82,5 +92,5 @@ export async function handleRunFinished(
     const outcome = await fireTrigger(sql, env, trigger, { body: payload, source: "event", causeRunId: runId });
     if (outcome.kind === "started") fired++;
   }
-  return done({ queuedStarted, fired, blocked });
+  return { queuedStarted, fired, blocked };
 }
