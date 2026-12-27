@@ -87,8 +87,8 @@ export type NewRun = {
   causeFileId?: string | null;
   /** An environment of the workspace (`environmentExists`); `production` when left out. */
   env?: string;
-  /** A run started from the editor on the draft (`runs.test`). */
-  test?: { nodeId?: string; outputs?: Record<string, unknown> } | null;
+  /** A run started from the editor on the draft (`runs.test`); the runner reads the outputs `outputRefs` points to. */
+  test?: { nodeId?: string; outputs?: Record<string, unknown>; outputRefs?: Record<string, { pin: true } | { nodeRunId: string }> } | null;
   /**
    * The workflow's limit and what this run does when it is full. Without it (an editor test) the run takes no slot and
    * starts at once. `max` null is no limit.

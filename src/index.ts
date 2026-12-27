@@ -46,7 +46,7 @@ import { cancelScheduledRun, fireScheduledRun, parseRunAt, readScheduledRun, sch
 import { announceRunStarted, deliverRunEvent, scheduleDeliveries } from "./deliveries";
 import { statusUrlOf, waitForRunResult } from "./results";
 import { hasCredits } from "./credits";
-import { dispatchQueued, environmentExists, rescueStranded, startRun, type Bindings } from "./runs";
+import { dispatchQueued, environmentExists, rescueStranded, startRun, type Bindings, type NewRun } from "./runs";
 
 /** Largest request body accepted. The body becomes the run input. */
 const MAX_BODY_BYTES = 256 * 1024;
@@ -652,9 +652,9 @@ app.post("/runs", async (c) => {
   const retryOf = optionalUuid(body.value.retryOf);
   const versionId = optionalUuid(body.value.workflowVersionId);
   if (triggeredBy === false || retryOf === false || versionId === false) return c.json({ error: "ids_must_be_uuids" }, 400);
-  // A test run of the draft (from the editor): `{ nodeId?, outputs? }`. It uses a draft version, so the workflow need not be published.
+  // A test run of the draft (from the editor): `{ nodeId?, outputRefs? }` (`outputs` from an older app). It uses a draft version, so the workflow need not be published.
   const test = body.value.test ?? null;
-  if (test !== null && (!isRecord(test) || (test.nodeId !== undefined && typeof test.nodeId !== "string") || (test.outputs !== undefined && !isRecord(test.outputs)))) return c.json({ error: "test_must_be_an_object" }, 400);
+  if (test !== null && (!isRecord(test) || (test.nodeId !== undefined && typeof test.nodeId !== "string") || (test.outputs !== undefined && !isRecord(test.outputs)) || (test.outputRefs !== undefined && !isRecord(test.outputRefs)))) return c.json({ error: "test_must_be_an_object" }, 400);
   if (test && !versionId) return c.json({ error: "test_needs_a_draft_version" }, 400);
   // Tests in the editor default to staging, every other run to production; any environment of the workspace may be asked for.
   const env = typeof body.value.env === "string" && body.value.env ? body.value.env : test ? "staging" : "production";
@@ -675,7 +675,7 @@ app.post("/runs", async (c) => {
     workspaceId: workflow.workspace_id,
     workflowId,
     workflowVersionId: versionId ?? workflow.current_version_id,
-    test: test as { nodeId?: string; outputs?: Record<string, unknown> } | null,
+    test: test as NewRun["test"],
     triggerId: null,
     triggerType: retryOf ? "retry" : "manual",
     input,
