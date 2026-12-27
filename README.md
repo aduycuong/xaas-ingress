@@ -8,7 +8,7 @@ Worker cửa vào của XaaS Workflows: mọi cách khởi động một run t�
 | `POST /internal/triggers/<id>/fire` | QStash Schedule, cho trigger loại `cron` | Chữ ký Upstash (signing keys) |
 | `POST /runs` | App `xaas-workflows`, khi người dùng bấm Run | Bearer `INGRESS_API_TOKEN` |
 
-Body của `POST /runs` có thể kèm `test` (`{}` hoặc `{ nodeId, outputs }`) cùng `workflowVersionId` của bản **nháp**: đó là run thử từ editor (`env` luôn là `staging`, workflow không cần đã publish, không vào Runs, không phát sự kiện).
+Body của `POST /runs` có thể kèm `test` (`{}` hoặc `{ nodeId, outputRefs }`, `outputRefs[<node>]` là `{ pin: true }` hoặc `{ nodeRunId }` để runner tự đọc output) cùng `workflowVersionId` của bản **nháp**: đó là run thử từ editor (`env` luôn là `staging`, workflow không cần đã publish, không vào Runs, không phát sự kiện).
 | `GET /health` | Uptime monitor | Không |
 
 Toàn bộ code nằm trong `src/index.ts`.
