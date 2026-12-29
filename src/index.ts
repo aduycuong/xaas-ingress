@@ -18,7 +18,7 @@
 //   POST /internal/callbacks/deliver         QStash: one attempt to POST an event of a run to a status callback (Upstash signature)
 //   POST /triggers/:id/fire                  "Fire now" from the xaas-workflows app (bearer token)
 //   POST /dispatch-queued                    the app's sweep: start queued runs whose workflow has a free slot, and hand over
-//                                            runs that took a slot but never reached Upstash (bearer token)
+//                                            runs that took a slot but never reached the runner, end those whose engine is gone (bearer token)
 //   POST /runs                               manual run from the xaas-workflows app (bearer token)
 //   POST /callbacks/:nodeRunId/:attempt      result of an async node (signed URL the runner gave the node)
 //   POST /hooks/telegram/:botId              updates of a bot whose connection emits events (secret_token of setWebhook)
@@ -46,6 +46,7 @@ import { cancelScheduledRun, fireScheduledRun, parseRunAt, readScheduledRun, sch
 import { announceRunStarted, deliverRunEvent, scheduleDeliveries } from "./deliveries";
 import { statusUrlOf, waitForRunResult } from "./results";
 import { hasCredits } from "./credits";
+import { stopEngine, sweepEngine } from "./engine";
 import { dispatchQueued, environmentExists, rescueStranded, startRun, type Bindings, type NewRun } from "./runs";
 
 /** Largest request body accepted. The body becomes the run input. */
@@ -107,7 +108,7 @@ const app = new Hono<{ Bindings: Bindings; Variables: { sql: Sql } }>();
 
 // One database handle per request, closed once the request is done (a Worker cannot reuse a socket across requests).
 // The handler is also kept alive with `waitUntil`: when the caller hangs up (the app gives up after its timeout, a
-// webhook client goes away), Cloudflare cancels the request, and a run already written but not yet handed to Upstash
+// webhook client goes away), Cloudflare cancels the request, and a run already written but not yet handed to the runner
 // would be left behind. With it the work goes on, for up to 30 seconds after the caller left.
 app.use(async (c, next) => {
   const sql = connect(databaseUrl(c.env));
@@ -624,11 +625,25 @@ app.post("/dispatch-queued", async (c) => {
   const waiting = (await sql`select distinct workflow_id from runs where status = 'queued' and dispatched_at is null and test is null limit 200`) as unknown as { workflow_id: string }[];
   let started = 0;
   for (const { workflow_id } of waiting) started += await dispatchQueued(sql, c.env, workflow_id);
-  // Runs that took a slot but never reached Upstash (the request handing them over died or got no answer).
+  // Runs that took a slot but never reached the runner (the request handing them over died or got no answer).
   const rescued = await rescueStranded(sql, c.env);
   // Runs a node `core.run_workflow` started and no longer waits for (milestone 69).
   const orphans = await cancelOrphans(sql, c.env);
-  return c.json({ workflows: waiting.length, started, rescued, orphans });
+  // Live runs whose engine stopped without ending them.
+  const lost = await sweepEngine(c.env).catch((error) => {
+    console.warn("[runs] the engine sweep failed", error instanceof Error ? error.message : error);
+    return 0;
+  });
+  return c.json({ workflows: waiting.length, started, rescued, orphans, lost });
+});
+
+// The app cancels a run: no further step of it starts. The app ends the run in the database itself.
+app.post("/runs/:id/stop", async (c) => {
+  if (!hasApiToken(c.env, c.req.header("authorization"))) return c.json({ error: "unauthorized" }, 401);
+  const id = c.req.param("id");
+  if (!isUuid(id)) return c.json({ error: "id_must_be_a_uuid" }, 400);
+  await stopEngine(c.env, id);
+  return c.json({ ok: true });
 });
 
 app.post("/runs", async (c) => {

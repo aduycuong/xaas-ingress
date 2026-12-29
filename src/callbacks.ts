@@ -1,9 +1,9 @@
 // POST /callbacks/:nodeRunId/:attempt: an async node (or the service it handed the URL to) reports its result.
 // The ingress only records what came and wakes the run; the runner reads it and ends the node run.
 
-import { Client } from "@upstash/workflow";
 import { validCallbackSignature } from "./callback-url";
 import type { Sql } from "./db";
+import { wakeRun } from "./engine";
 import type { Bindings } from "./runs";
 
 /** Largest callback body kept, in UTF-8 bytes; a bigger one is refused with 413. */
@@ -76,7 +76,7 @@ export async function recordCallback(
   // 202: a node may call back before the runner has recorded its answer (the attempt row exists before the node is called).
   const [row] = await sql`
     with target as (
-      select a.id, a.callback_at, r.id as run_id, r.engine_run_id
+      select a.id, a.callback_at, r.id as run_id
       from attempts a
       join node_runs nr on nr.id = a.node_run_id
       join runs r on r.id = nr.run_id
@@ -88,13 +88,12 @@ export async function recordCallback(
       where id = (select id from target) and callback_at is null
       returning id
     )
-    select t.run_id, t.engine_run_id, (select id from written) is not null as written from target t`;
+    select t.run_id, (select id from written) is not null as written from target t`;
   if (!row) return "not_waiting";
 
-  // Wakes the run. With `workflowRunId` Upstash keeps the event for the run even if it is not waiting yet.
+  // Wakes the run. The event is kept for it even if it is not waiting yet.
   try {
-    const client = new Client({ token: env.QSTASH_TOKEN, baseUrl: env.QSTASH_URL || undefined });
-    await client.notify({ eventId: callbackEventId(nodeRunId, attempt), eventData: { attempt }, workflowRunId: row.engine_run_id ?? row.run_id });
+    await wakeRun(env, String(row.run_id), callbackEventId(nodeRunId, attempt));
   } catch (error) {
     console.warn("[callbacks] notify failed", error instanceof Error ? error.message : error);
     return "notify_failed";

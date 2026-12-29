@@ -4,7 +4,7 @@
 //   - `reportToCaller`: that run ended, so the waiting attempt gets its callback. It only says which run; the runner reads
 //     the output from the database, so its size does not matter here.
 //   - `cancelCalledRuns`: a run nobody waits for any more is cancelled. The app does it (`/api/internal/cancel-called-runs`):
-//     it already stops a run on Upstash and clears its realtime entries.
+//     it already stops the engine of a run and clears its realtime entries.
 
 import { recordCallback } from "./callbacks";
 import { hasCredits } from "./credits";

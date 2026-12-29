@@ -40,10 +40,13 @@ export const isKeyTaken = (error: unknown) => (error as { code?: unknown } | nul
 
 const encoder = new TextEncoder();
 
-/** Signature of a request to the runner: hex HMAC-SHA256 of `run-call.<timestamp>.<body>` (runner/src/call.ts, same code). */
-export async function signCall(key: string, timestamp: number, body: string): Promise<string> {
+/** What a signed request to the runner is for: a signature of one is not good for the other. */
+export type CallPurpose = "run-call" | "run-engine";
+
+/** Signature of a request to the runner: hex HMAC-SHA256 of `<purpose>.<timestamp>.<body>` (runner/src/call.ts, same code). */
+export async function signCall(key: string, timestamp: number, body: string, purpose: CallPurpose = "run-call"): Promise<string> {
   const cryptoKey = await crypto.subtle.importKey("raw", encoder.encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const bytes = new Uint8Array(await crypto.subtle.sign("HMAC", cryptoKey, encoder.encode(`run-call.${timestamp}.${body}`)));
+  const bytes = new Uint8Array(await crypto.subtle.sign("HMAC", cryptoKey, encoder.encode(`${purpose}.${timestamp}.${body}`)));
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 

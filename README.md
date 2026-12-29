@@ -1,6 +1,6 @@
 # xaas-ingress
 
-Worker cửa vào của XaaS Workflows: mọi cách khởi động một run từ bên ngoài đều đi qua đây. Ingress tạo dòng `runs` trong database rồi trigger Upstash Workflow để runner chạy. Kiến trúc: `xaas-workflows/docs/kien-truc-upstash-cloudflare-hono.md`.
+Worker cửa vào của XaaS Workflows: mọi cách khởi động một run từ bên ngoài đều đi qua đây. Ingress tạo dòng `runs` trong database rồi giao cho runner qua service binding `RUNNER`; runner chạy nó trên Cloudflare Workflows. Kiến trúc: `xaas-workflows/docs/kien-truc-upstash-cloudflare-hono.md`.
 
 | Route | Ai gọi | Xác thực |
 | --- | --- | --- |
@@ -29,11 +29,7 @@ npm install
 npx wrangler login
 ```
 
-2. Khai báo URL của runner. Thêm vào `wrangler.jsonc`, không có dấu `/` ở cuối:
-
-```jsonc
-"vars": { "RUNNER_URL": "https://xaas-runner.<subdomain>.workers.dev" }
-```
+2. Deploy runner trước: ingress gọi nó qua service binding `RUNNER` trong `wrangler.jsonc`, và cả hai phải có cùng `CALLBACK_SIGNING_KEY`.
 
 3. Đặt secret. Mỗi lệnh sẽ hỏi giá trị; nếu Worker chưa tồn tại, wrangler hỏi có tạo không, chọn có.
 
@@ -102,12 +98,12 @@ Kết quả mong đợi: `202` kèm `runId`. Sau vài giây, dòng tương ứng
 | --- | --- |
 | `404 not_found` | Không có trigger `webhook` nào dùng token đó |
 | `409 skipped` | Trigger đang tắt, hoặc workflow chưa `active` / chưa có version đã publish |
-| `500 could_not_start_run` | Không ghi được database hoặc không trigger được Upstash; xem log. Thường do thiếu secret hoặc sai `RUNNER_URL` |
+| `500 could_not_start_run` | Không ghi được database hoặc runner từ chối nhận run; xem log. Thường do thiếu secret hoặc `CALLBACK_SIGNING_KEY` khác với runner |
 | `503 api_token_not_configured` (ở `/runs`) | Chưa đặt secret `INGRESS_API_TOKEN` |
 
-Nếu run được tạo nhưng đứng mãi ở `queued`, Upstash không gọi được runner: kiểm tra `RUNNER_URL` và signing keys của runner.
+Nếu run được tạo nhưng đứng mãi ở `queued`, runner chưa nhận được nó: xem log của ingress và runner.
 
-Mỗi lời gọi Upstash khi giao run chờ tối đa 8 giây (client của Upstash không tự có timeout). Không có trả lời thì ingress tra Upstash xem run đã tới chưa rồi mới gọi lại, nên một run không bao giờ được khởi động hai lần. Vẫn không có trả lời thì run giữ slot, chưa có `engine_run_id`, và sweep `POST /dispatch-queued` giao lại sau 2 phút. Mọi request (và `email()`) được giữ bằng `waitUntil`, nên caller ngắt kết nối giữa chừng không làm run bị bỏ dở.
+Mỗi lời gọi runner khi giao run chờ tối đa 8 giây. Không có trả lời thì ingress gọi lại; instance của Cloudflare Workflows có id là id của run, nên một run không bao giờ được khởi động hai lần. Vẫn không có trả lời thì run giữ slot, chưa có `engine_run_id`, và sweep `POST /dispatch-queued` giao lại sau 2 phút. Mọi request (và `email()`) được giữ bằng `waitUntil`, nên caller ngắt kết nối giữa chừng không làm run bị bỏ dở.
 
 ### Các lần sau
 
@@ -119,7 +115,7 @@ npm run typecheck
 npm run deploy
 ```
 
-- Deploy không gây gián đoạn và không ảnh hưởng tới run đang chạy: sau khi trigger, run chỉ còn đi giữa Upstash và runner.
+- Deploy không gây gián đoạn và không ảnh hưởng tới run đang chạy: sau khi giao, run nằm ở runner.
 - Secret giữ nguyên qua các lần deploy; chỉ đặt lại khi đổi giá trị.
 - Khi runner có route mới (ví dụ `/run/v5`), đổi hằng `RUNNER_ROUTE` trong `src/runs.ts` rồi deploy lại; run mới sẽ đi vào route mới.
 
@@ -151,7 +147,7 @@ URL webhook là thứ người dùng dán vào hệ thống khác, nên nên dù
 
 ## Chạy ở local
 
-Xem `../README.md`. Tóm tắt: chép `.dev.vars.example` thành `.dev.vars`, điền giá trị, đặt `RUNNER_URL` bằng URL công khai của runner (URL của tunnel khi runner chạy ở local), rồi:
+Xem `../README.md`. Tóm tắt: chép `.dev.vars.example` thành `.dev.vars`, điền giá trị, rồi:
 
 ```bash
 npm run dev
@@ -176,7 +172,8 @@ Ingress nghe ở cổng 8788.
 | `POST /internal/runs/cancel-called` | Runner báo attempt đã hết Max wait: nhờ app hủy run nó chờ (`<APP_URL>/api/internal/cancel-called-runs`, ký như file API với purpose `cancel-called-runs`) | HMAC `CALLBACK_SIGNING_KEY` |
 | `POST /internal/callbacks/deliver` | Một lần POST kết quả của run tới callback URL; trả 502 để QStash thử lại | Chữ ký Upstash |
 | `POST /triggers/:id/fire` | "Fire now" từ app | Bearer `INGRESS_API_TOKEN` |
-| `POST /dispatch-queued` | Sweep của app: khởi động run đang xếp hàng khi trigger còn slot, và giao lại cho Upstash run đã lấy slot hơn 2 phút mà chưa có `engine_run_id` (tra Upstash trước, không khởi động hai lần); hủy run con mà node `core.run_workflow` không còn chờ | Bearer `INGRESS_API_TOKEN` |
+| `POST /runs/:id/stop` | App hủy run: engine không chạy thêm step nào | Bearer `INGRESS_API_TOKEN` |
+| `POST /dispatch-queued` | Sweep của app: khởi động run đang xếp hàng khi trigger còn slot, và giao lại cho runner run đã lấy slot hơn 2 phút mà chưa có `engine_run_id` (không khởi động hai lần); kết thúc run mà engine đã dừng; hủy run con mà node `core.run_workflow` không còn chờ | Bearer `INGRESS_API_TOKEN` |
 | `POST /runs` | Chạy workflow từ app | Bearer `INGRESS_API_TOKEN` |
 | `POST /hooks/telegram/:botId` | Update của bot có connection bật sự kiện (app gọi `setWebhook`) | Header `X-Telegram-Bot-Api-Secret-Token`, so SHA-256 với `connection_subscriptions.secret_hash` |
 | `GET /hooks/facebook` | Facebook xác minh webhook của app | `hub.verify_token` = secret `FACEBOOK_WEBHOOK_VERIFY_TOKEN` |
