@@ -4,8 +4,8 @@
 
 import { reportToCaller } from "./called-runs";
 import { announceRunStarted } from "./deliveries";
-import { Client } from "@upstash/workflow";
 import type { Sql } from "./db";
+import { ENGINE_TIMEOUT_MS, EngineRefusal, startEngine, type StartEngine } from "./engine";
 import { variableValue } from "./graph";
 
 export type { Sql };
@@ -23,9 +23,7 @@ export type Bindings = {
   PUBLIC_URL?: string;
   /** Signs the callback URLs of async nodes (the runner makes them, `POST /callbacks/...` checks them); same value as the runner. */
   CALLBACK_SIGNING_KEY?: string;
-  /** Public URL of the runner Worker, without a trailing slash. */
-  RUNNER_URL: string;
-  /** The runner, for `POST /api/:token/call` (`call.ts`). */
+  /** The runner: it runs the runs (`engine.ts`) and answers `POST /api/:token/call` (`call.ts`). */
   RUNNER?: { fetch: (input: string, init?: RequestInit) => Promise<Response> };
   /** Shared with the xaas-workflows app for `POST /runs` and the internal calls the app makes. */
   INGRESS_API_TOKEN?: string;
@@ -50,9 +48,6 @@ export type Bindings = {
   UPSTASH_REDIS_REST_URL?: string;
   UPSTASH_REDIS_REST_TOKEN?: string;
 };
-
-/** Route of the runner. A runner change that reorders or renames steps comes with a new route. */
-const RUNNER_ROUTE = "/run/v4";
 
 export function uuidv7(now: number = Date.now()): string {
   const bytes = new Uint8Array(16);
@@ -100,7 +95,7 @@ export type NewRun = {
   callbackUrl?: string | null;
   /** The scheduled run that starts it (`runs.scheduled_run_id`, unique: a scheduled run never makes two runs). */
   scheduledRunId?: string | null;
-  /** `call`: run inside the request (`call.ts`), never handed to Upstash. */
+  /** `call`: run inside the request (`call.ts`), never handed to the engine. */
   mode?: "background" | "call";
   /** `Idempotency-Key` of a call. */
   idempotencyKey?: string | null;
@@ -191,20 +186,18 @@ export async function insertRun(sql: Sql, run: NewRun): Promise<InsertedRun | nu
   return row ? { runId: row.id, no: Number(row.no), dispatched: row.dispatched_at !== null } : null;
 }
 
-/** Longest wait for one answer of Upstash. Its client has no timeout of its own, so a call that hangs would wait forever. */
-export const ENGINE_TIMEOUT_MS = 8_000;
 /** Calls to start a run before it is left to the stranded sweep (`rescueStranded`). */
 const ENGINE_ATTEMPTS = 2;
 
 /** Thrown by `withTimeout` when the promise did not settle in time: the call may still have reached the other side. */
 export class EngineTimeout extends Error {
   constructor(ms: number) {
-    super(`No answer from Upstash within ${ms} ms.`);
+    super(`No answer from the runner within ${ms} ms.`);
     this.name = "EngineTimeout";
   }
 }
 
-/** The promise, or an `EngineTimeout` after `ms`. The call behind it is not aborted (the Upstash client takes no signal). */
+/** The promise, or an `EngineTimeout` after `ms`. */
 export function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const late = new Promise<never>((_, reject) => {
@@ -213,70 +206,45 @@ export function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 }
 
-/** What `handToRunner` needs of Upstash: start a run, and find one started before (its engine run id, or null). */
-export type Engine = {
-  trigger(runId: string): Promise<string>;
-  find(runId: string): Promise<string | null>;
-};
-
-/** The Upstash Workflow client behind `Engine`. The engine run id is `wfr_<runId>`, so a run is never started under two ids. */
-export function upstashEngine(env: Bindings): Engine {
-  const client = new Client({ token: env.QSTASH_TOKEN, baseUrl: env.QSTASH_URL || undefined });
-  return {
-    async trigger(runId) {
-      const { workflowRunId } = await client.trigger({ url: `${env.RUNNER_URL.replace(/\/$/, "")}${RUNNER_ROUTE}`, workflowRunId: runId, body: { runId } });
-      return workflowRunId;
-    },
-    async find(runId) {
-      const { runs } = await client.logs({ filter: { workflowRunId: `wfr_${runId}` }, count: 1 });
-      return runs[0]?.workflowRunId ?? null;
-    },
-  };
-}
+/**
+ * `handed`: the engine has the run. `failed`: the runner refused it (the run is failed). `unknown`: no answer, or an error
+ * that may pass, so the run may or may not have started; it stays dispatched without an engine run id for `rescueStranded`.
+ */
+export type HandOutcome = { kind: "handed" } | { kind: "failed"; error: unknown } | { kind: "unknown"; error: unknown };
 
 /**
- * `handed`: Upstash has the run. `failed`: Upstash refused it (the run is failed). `unknown`: no answer in time, so the
- * run may or may not have reached Upstash; it stays dispatched without an engine run id for `rescueStranded`.
+ * Starts the run, each call bounded by `timeoutMs`. Calling again is safe: the engine starts a run once, whatever it is
+ * asked. A refusal is final. Pure apart from the engine.
  */
-export type HandOutcome = { kind: "handed"; engineRunId: string } | { kind: "failed"; error: unknown } | { kind: "unknown"; error: unknown };
-
-/**
- * Starts the run on Upstash, each call bounded by `timeoutMs`. A call without an answer may have reached Upstash, so
- * before calling again it looks the run up, and never starts it twice. A refusal is final. Pure apart from the engine.
- */
-export async function deliverToEngine(engine: Engine, runId: string, options: { attempts?: number; timeoutMs?: number; lookFirst?: boolean } = {}): Promise<HandOutcome> {
-  const attempts = options.attempts ?? ENGINE_ATTEMPTS;
+export async function deliverToEngine(start: StartEngine, runId: string, options: { attempts?: number; timeoutMs?: number } = {}): Promise<HandOutcome> {
   const timeoutMs = options.timeoutMs ?? ENGINE_TIMEOUT_MS;
-  let unanswered: unknown;
-  for (let attempt = 0; attempt < attempts; attempt++) {
+  let last: unknown;
+  for (let attempt = 0; attempt < (options.attempts ?? ENGINE_ATTEMPTS); attempt++) {
     try {
-      if (attempt > 0 || options.lookFirst) {
-        const found = await withTimeout(engine.find(runId), timeoutMs);
-        if (found) return { kind: "handed", engineRunId: found };
-      }
-      return { kind: "handed", engineRunId: await withTimeout(engine.trigger(runId), timeoutMs) };
+      await withTimeout(start(runId), timeoutMs);
+      return { kind: "handed" };
     } catch (error) {
-      if (!(error instanceof EngineTimeout)) return { kind: "failed", error };
-      unanswered = error;
+      if (error instanceof EngineRefusal) return { kind: "failed", error };
+      last = error;
     }
   }
-  return { kind: "unknown", error: unanswered };
+  return { kind: "unknown", error: last };
 }
 
 /**
- * Starts the run on Upstash and records its engine run id; true when it did. A refusal marks the run failed and throws.
- * The run waiting for it, if one is (`called-runs.ts`), hears of the refusal: no runner will announce this end.
- * No answer in time leaves the run dispatched without an engine run id, for `rescueStranded` (false, nothing thrown):
- * the run keeps its slot rather than being started twice or failed when it may be running.
+ * Starts the run and records its engine run id, which is the id of the run; true when it did. A refusal marks the run
+ * failed and throws. The run waiting for it, if one is (`called-runs.ts`), hears of the refusal: no runner will announce
+ * this end. No answer leaves the run dispatched without an engine run id, for `rescueStranded` (false, nothing thrown):
+ * the run keeps its slot rather than being failed when it may be running.
  */
-export async function handToRunner(sql: Sql, env: Bindings, runId: string, options: { engine?: Engine; lookFirst?: boolean } = {}): Promise<boolean> {
-  const outcome = await deliverToEngine(options.engine ?? upstashEngine(env), runId, { lookFirst: options.lookFirst });
+export async function handToRunner(sql: Sql, env: Bindings, runId: string, start: StartEngine = startEngine(env)): Promise<boolean> {
+  const outcome = await deliverToEngine(start, runId);
   if (outcome.kind === "handed") {
-    await sql`update runs set engine_run_id = ${outcome.engineRunId} where id = ${runId}`;
+    await sql`update runs set engine_run_id = ${runId} where id = ${runId}`;
     return true;
   }
   if (outcome.kind === "unknown") {
-    console.warn("[runs] no answer from Upstash, left for the stranded sweep", { runId });
+    console.warn("[runs] the run was not taken, left for the stranded sweep", { runId, error: outcome.error instanceof Error ? outcome.error.message : String(outcome.error) });
     return false;
   }
   const failure = JSON.stringify({ code: "TRIGGER_FAILED", message: "The run could not be handed to the runner." });
@@ -296,11 +264,11 @@ export async function startRun(sql: Sql, env: Bindings, run: NewRun): Promise<In
 export const STRANDED_AFTER_SECONDS = 120;
 
 /**
- * Runs that took a slot (`dispatched_at`) but never got an engine run id: the request handing them to Upstash died or got
- * no answer. Each is claimed (its `dispatched_at` moved on, so a sweep at the same time skips it), looked up on Upstash
- * (it may have arrived late), and started there if it is not. Returns how many reached Upstash.
+ * Runs that took a slot (`dispatched_at`) but never got an engine run id: the request handing them over died or got no
+ * answer. Each is claimed (its `dispatched_at` moved on, so a sweep at the same time skips it) and started; one that had
+ * started after all is not started again. Returns how many the engine has.
  */
-export async function rescueStranded(sql: Sql, env: Bindings, engine: Engine = upstashEngine(env)): Promise<number> {
+export async function rescueStranded(sql: Sql, env: Bindings, start: StartEngine = startEngine(env)): Promise<number> {
   const claimed = (await sql`
     update runs set dispatched_at = now()
     where id in (
@@ -313,7 +281,7 @@ export async function rescueStranded(sql: Sql, env: Bindings, engine: Engine = u
   let rescued = 0;
   for (const { id } of claimed) {
     try {
-      if (!(await handToRunner(sql, env, id, { engine, lookFirst: true }))) continue;
+      if (!(await handToRunner(sql, env, id, start))) continue;
       await announceRunStarted(sql, env, id);
       rescued++;
     } catch (error) {

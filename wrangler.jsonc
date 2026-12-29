@@ -7,7 +7,7 @@
   "observability": { "enabled": true },
   // Warm connections to PlanetScale (cache off); used instead of DATABASE_URL. See the README of the workers folder.
   "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "c524d196b04e409ea2ad8d9888cde6f9" }],
-  // `POST /api/:token/call` runs the workflow inside the request: the runner must be deployed first.
+  // The runner runs every run (src/engine.ts, `POST /api/:token/call`): it must be deployed first.
   "services": [{ "binding": "RUNNER", "service": "xaas-runner" }],
   // Email inboxes (milestone 44 of the app): an email that reached `*@xaas.im` (Cloudflare Email Routing, catch-all
   // to this Worker) is put in `tmp/files/` of the workspace files bucket for the app to save.
@@ -18,7 +18,6 @@
   // DATABASE_URL: PlanetScale Postgres, `?sslmode=verify-full` without `sslrootcert` (pg reads that as a file path).
   // Optional: a Hyperdrive binding named HYPERDRIVE replaces DATABASE_URL (see the README of the workers folder).
   "vars": {
-    "RUNNER_URL": "https://runner.xaas.im",
     "PUBLIC_URL": "https://ingress.xaas.im",
     // The xaas-workflows app: the file API (/v1/...) passes its calls to <APP_URL>/api/internal/file-api.
     "APP_URL": "https://xaas.im",
