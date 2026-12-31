@@ -15,7 +15,7 @@ Toàn bộ code nằm trong `src/index.ts`.
 
 ## Deploy lên Cloudflare
 
-Thứ tự giữa các Worker: **node → runner → ingress**. Ingress cần URL của runner, nên deploy runner trước (xem `../runner/README.md`).
+Thứ tự giữa các Worker: **node → runner → ingress**. Ingress gọi runner qua service binding `RUNNER`, nên deploy runner trước (xem `../runner/README.md`).
 
 ### Lần đầu
 
@@ -117,7 +117,7 @@ npm run deploy
 
 - Deploy không gây gián đoạn và không ảnh hưởng tới run đang chạy: sau khi giao, run nằm ở runner.
 - Secret giữ nguyên qua các lần deploy; chỉ đặt lại khi đổi giá trị.
-- Khi runner có route mới (ví dụ `/run/v5`), đổi hằng `RUNNER_ROUTE` trong `src/runs.ts` rồi deploy lại; run mới sẽ đi vào route mới.
+- Ingress gọi runner ở `/engine/*` (`src/engine.ts`) và `/run/call` (`src/call.ts`). Đổi một route thì deploy runner nhận cả route cũ lẫn mới trước, rồi deploy ingress, sau đó mới bỏ route cũ.
 
 ### Quay lại bản trước và xem log
 
